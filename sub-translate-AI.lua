@@ -6,8 +6,8 @@
     * link: https://github.com/dyphire/mpv-sub-fastwhisper
     *
     * The faster-whisper transcription part has been stripped. This script only
-    * translates the current external .srt subtitle through an OpenAI-compatible
-    * API and builds a bilingual .ass file.
+    * translates the current external subtitle (.srt/.vtt/.ass/.ssa) through an
+    * OpenAI-compatible API and builds a bilingual .ass file.
     * Usage: script-message-to sub_translate_AI translate
 ]]
 
@@ -95,9 +95,34 @@ local o = {
     orig_alpha = 0,
     -- Distance from the bottom edge, so a two line block is not glued to it
     margin_v = 40,
+    -- Path to the ffmpeg executable used to extract embedded text subtitles.
+    -- Leave empty to search the system PATH; set a full path to override.
+    ffmpeg_path = "",
+    -- Automatically start translating when a video with a supported subtitle
+    -- (external .srt/.vtt/.ass/.ssa or embedded text subtitle) is opened.
+    -- Off by default; toggling the menu item persists the new value back to
+    -- script-opts/sub_translate_AI.conf.
+    auto_translate = false,
+    -- If the API preflight finds the local model service is not running,
+    -- run auto_start_command (or fall back to `lms server start` when empty)
+    -- and wait up to auto_start_timeout seconds for /models to become ready.
+    -- Off by default; the model is still selected by api_mode.
+    auto_start_service = false,
+    -- Shell command used to start the local model service. Empty means try
+    -- LM Studio's CLI (lms server start). Example custom command:
+    --   ollama serve
+    auto_start_command = "",
+    -- Seconds to wait for the service's /models endpoint after starting it.
+    auto_start_timeout = 30,
 }
 
 options.read_options(o)
+
+-- Output files written next to the source subtitle:
+--   xxx.译文.srt  pure translated subtitles, also reused as translation cache
+--   xxx.双语.ass  bilingual ASS displayed in mpv
+local TRANSLATED_SUFFIX = ".译文.srt"
+local BILINGUAL_SUFFIX = ".双语.ass"
 ------------------------
 
 -- Trim leading/trailing blanks. Spelled out once: it used to be inlined as
@@ -142,6 +167,36 @@ local content_cache = {}
 -- Guards against a second trigger while a translation is still running (the
 -- queue would be rebuilt and every line requested twice)
 local translating = false
+-- Subtitle file the caches above currently belong to. Cleared on unload; a
+-- manual script-message translate <other subtitle> switches it and resets them.
+local cached_file = nil
+-- Temporary .srt files extracted from embedded subtitle tracks; removed on
+-- unload so they do not pile up in %TEMP%.
+local embedded_temp_files = {}
+local temp_subtitle_counter = 0
+-- Remember which embedded track was used for a video, so a retranslate after
+-- the generated .双语.ass takes over the selected track can pick the same one.
+local last_embedded_track_by_base = {}
+-- Remember which source (external file or embedded track) was last used for a
+-- given output base, so retranslate picks the original source instead of the
+-- first same-named file in a fixed format order.
+local last_source_by_base = {}
+-- Timer scheduled by file-loaded for auto_translate.
+local auto_translate_timer = nil
+-- Exposed to mpv/dyn_menu so the "开/关 自动翻译（AI）" menu item can show
+-- its checked state (input.conf reads this user-data property).
+local AUTO_TRANSLATE_PROPERTY = "user-data/sub_translate_ai/auto_translate"
+local function publish_auto_translate()
+    mp.set_property_native(AUTO_TRANSLATE_PROPERTY, o.auto_translate == true)
+end
+publish_auto_translate()
+-- Exposed to mpv/dyn_menu so the "开/关 自动启动本地模型服务（AI）" menu
+-- item can show its checked state.
+local AUTO_START_SERVICE_PROPERTY = "user-data/sub_translate_ai/auto_start_service"
+local function publish_auto_start_service()
+    mp.set_property_native(AUTO_START_SERVICE_PROPERTY, o.auto_start_service == true)
+end
+publish_auto_start_service()
 -- Cancel handles of the requests currently in flight, aborted when a file is
 -- unloaded so a late callback cannot touch a new file's state
 local active_cancels = {}
@@ -160,12 +215,26 @@ end
 -- Drop ASS override tags and HTML tags: they carry no meaning for a
 -- translation and the model may start imitating them.
 local function strip_tags(text)
-    return (text or ""):gsub("{[^{}]-}", ""):gsub("<[^<>]-", "")
+    return (text or ""):gsub("{[^{}]-}", ""):gsub("<[^<>]->", "")
 end
 
--- Lines that carry nothing to translate: music notes, ellipsis, bare numbers.
+-- Lines that carry nothing to translate: music notes, ellipsis, bare numbers,
+-- and the fullwidth/CJK punctuation & symbols a subtitle line can consist of.
+-- Kept as whole strings, never inside a Lua character class: a multibyte
+-- character in [] is matched byte by byte (see the note below).
+local NOOP_MARKS = {
+    "♪", "♫", "♬", "♩", "♭", "♮", "♯",
+    "…", "‥", "—", "–", "•", "·",
+    "。", "、", "，", "．", "；", "：", "？", "！", "～", "〜", "・",
+    "“", "”", "‘", "’", "（", "）", "【", "】", "《", "》", "〈", "〉",
+    "「", "」", "『", "』", "［", "］", "｛", "｝", "＿", "－", "＃", "＠", "＆", "＊",
+    "→", "←", "↑", "↓", "★", "☆", "♥", "♡",
+}
 local function is_noop_text(text)
     local stripped = strip_tags(text):gsub("[%s%p]", ""):gsub("[%d]", "")
+    for _, mark in ipairs(NOOP_MARKS) do
+        stripped = stripped:gsub(mark, "")
+    end
     return stripped == ""
 end
 
@@ -175,11 +244,54 @@ local function has_cjk(text)
     return text:find("[\228-\233][\128-\191]") ~= nil
 end
 
+-- The fullwidth bar is a plain 3-byte string, never a member of a Lua
+-- character class: [|｜] would also match the 0xBD byte inside common Chinese
+-- characters such as "你", slicing lines mid-UTF-8.
+local FULLWIDTH_BAR = "｜"
+local CN_COMMA = "、"
+
+local function find_bar(text)
+    local pos = text:find("|", 1, true)
+    if pos then return pos, 1 end
+    pos = text:find(FULLWIDTH_BAR, 1, true)
+    if pos then return pos, #FULLWIDTH_BAR end
+    return nil
+end
+
 -- Recognise "1 |", "1.", "1)", "[1]", "1:", "1、" and the fullwidth bar.
 local function line_number(line)
-    return line:match("^%s*%[%s*(%d+)%s*%]%s*[|｜]%s*")
-        or line:match("^%s*(%d+)%s*[|｜]%s*")
-        or line:match("^%s*%[?%s*(%d+)%s*%]?%s*[%.%)%:、]%s+")
+    line = line:gsub(FULLWIDTH_BAR, "|")
+    local num = line:match("^%s*%[%s*(%d+)%s*%]%s*|%s*")
+        or line:match("^%s*(%d+)%s*|%s*")
+    if num then return num end
+    num = line:match("^%s*%[%s*(%d+)%s*%]%s*[%.%)%:]?%s*")
+    if num then return num end
+    return line:match("^%s*(%d+)%s*[%.%)%:]%s+")
+        or line:match("^%s*(%d+)%s*%)%s*")
+        or line:match("^%s*(%d+)%s*" .. CN_COMMA .. "%s*")
+end
+
+-- Remove the "<number><separator>" prefix line_number() recognised. Every
+-- recognised spelling is covered: "[1] ", "[1]. ", "1. ", "1) ", "1)text",
+-- "1: ", "1、", "1 | " and the fullwidth bar variants.
+local function strip_number_prefix(s, num)
+    local text = s
+    local bracket = text:gsub("^%s*%[%s*" .. num .. "%s*%]", "", 1)
+    if bracket ~= text then
+        text = bracket
+    else
+        text = text:gsub("^%s*" .. num, "", 1)
+    end
+    text = text:gsub("^%s*[%.%)%:]%s*", "", 1)
+    text = text:gsub("^%s+", "", 1)
+    if text:sub(1, #CN_COMMA) == CN_COMMA then
+        return trim(text:sub(#CN_COMMA + 1))
+    end
+    local bar, bar_len = find_bar(text)
+    if bar == 1 then
+        return trim(text:sub(1 + bar_len))
+    end
+    return trim(text)
 end
 
 -- Reduce one line of model output to "<number>", "<translated text>"
@@ -189,19 +301,10 @@ local function sanitize_output_line(line)
     local num = line_number(s)
     if not num then return nil, nil end
 
-    local text = s
-    local bar = text:find("[|｜]")
-    if bar then
-        text = text:sub(bar + 1)
-    else
-        text = text:gsub("^%s*%[%s*%d+%s*%]%s*[%.%)%:、]%s*", "")
-    end
-    text = trim(text)
-
+    local text = strip_number_prefix(s, num)
     -- "1 | 1 | text" -- some models repeat the number; strip it once more
-    local inner = text:match("^%s*%[?%s*(%d+)%s*%]?%s*[|｜]%s*(.+)$")
-    if inner == num then
-        text = trim(text:gsub("^%s*%[?%s*%d+%s*%]?%s*[|｜]%s*", ""))
+    if line_number(text) == num then
+        text = strip_number_prefix(text, num)
     end
 
     if text == "" then return nil, nil end
@@ -312,6 +415,51 @@ local function file_exists(path)
     return false
 end
 
+-- Supported external subtitle formats. Matching is case-insensitive.
+local SUPPORTED_SUBTITLE_EXTS = {
+    srt = true,
+    vtt = true,
+    ass = true,
+    ssa = true,
+}
+
+local function subtitle_ext(path)
+    if type(path) ~= "string" then return nil end
+    local ext = path:match("%.([%a]+)$")
+    if not ext then return nil end
+    ext = ext:lower()
+    if SUPPORTED_SUBTITLE_EXTS[ext] then return ext end
+    return nil
+end
+
+-- Replace the last filename extension with another suffix. Accepts subtitle
+-- paths and video paths (mkv/mp4/...) because embedded subtitles write their
+-- output next to the video file.
+local function path_with_suffix(path, suffix)
+    if type(path) ~= "string" then return nil end
+    local base = path:match("^(.*)%.[%w]+$")
+    if not base or base == "" then return nil end
+    return base .. suffix
+end
+
+-- True for the two files this script writes next to the source/video.
+local function is_generated_output(path)
+    if type(path) ~= "string" then return false end
+    local lower = path:lower()
+    return lower:match("%.译文%.srt$") ~= nil or lower:match("%.双语%.ass$") ~= nil
+end
+
+local function output_base_of_generated(path)
+    if type(path) ~= "string" then return nil end
+    local lower = path:lower()
+    if lower:match("%.双语%.ass$") then
+        return path:sub(1, #path - #BILINGUAL_SUFFIX)
+    elseif lower:match("%.译文%.srt$") then
+        return path:sub(1, #path - #TRANSLATED_SUFFIX)
+    end
+    return nil
+end
+
 -- Punctuation / quote / blank normalisation for the "already translated?"
 -- comparison below. File scope, not nested inside is_text_identical: that one
 -- runs once per translated line on every .ass refresh, and a closure created
@@ -354,21 +502,45 @@ local function is_text_identical(text1, text2)
 end
 
 local function format_time(time_str)
-    local h, m, s, ms = nil, nil, nil, nil
-    -- "," is the separator .srt actually uses; without it in this pattern every
-    -- comma separated timestamp fell through to the "give up, return as is"
-    -- branch below, and a one digit hour reached the .ass unpadded ("0:00:01.00"
-    -- for "0:00:01,000").
+    if type(time_str) ~= "string" then return time_str end
+    local h, m, s, frac = nil, nil, nil, nil
+    -- SRT/VTT use "," or ".", ASS uses "." with centiseconds. Accept ":" as
+    -- well for the malformed files seen in the wild, and normalise any
+    -- fractional digit count to milliseconds instead of assuming 3 digits.
     if time_str:match("^%d+:%d+:%d+[%.,:]%d+$") then
-        h, m, s, ms = time_str:match("(%d+):(%d+):(%d+)[%.,:](%d+)")
+        h, m, s, frac = time_str:match("(%d+):(%d+):(%d+)[%.,:](%d+)")
     elseif time_str:match("^%d+:%d+[%.,:]%d+$") then
         h = 0
-        m, s, ms = time_str:match("(%d+):(%d+)[%.,:](%d+)")
+        m, s, frac = time_str:match("(%d+):(%d+)[%.,:](%d+)")
     else
         return time_str
     end
 
+    h, m, s = tonumber(h), tonumber(m), tonumber(s)
+    local ms = tonumber(frac) or 0
+    local n = #frac
+    if n == 1 then
+        ms = ms * 100
+    elseif n == 2 then
+        ms = ms * 10
+    elseif n > 3 then
+        ms = math.floor(ms / (10 ^ (n - 3)))
+    end
     return string.format("%02d:%02d:%02d,%03d", h, m, s, ms)
+end
+
+-- Build one subtitle entry in the shape the rest of the script expects:
+-- a canonical SRT timestamp key plus ASS centisecond start/end times.
+local function make_subtitle_entry(index, start_raw, end_raw, text)
+    local start_canon = format_time(start_raw)
+    local end_canon = format_time(end_raw)
+    return {
+        index = index,
+        timestamp = start_canon .. " --> " .. end_canon,
+        start_time = start_canon:gsub(",", "."):sub(1, -2),
+        end_time = end_canon:gsub(",", "."):sub(1, -2),
+        text = text,
+    }
 end
 
 -- A whole "start --> end" line: one or two digit hours, seconds optional,
@@ -379,14 +551,14 @@ end
 local TIMESTAMP_LINE = "^%s*(%d+:%d+:?%d*[%.,:]%d+)%s*%-%-%>%s*(%d+:%d+:?%d*[%.,:]%d+)%s*$"
 
 local function timestamp_to_seconds(timestamp)
-    local h, m, s, ms = timestamp:match("(%d+):(%d+):(%d+)[,%.](%d+)")
+    local h, m, s, ms = timestamp:match("(%d+):(%d+):(%d+)[,%.:](%d+)")
     if not (h and m and s and ms) then return 0 end
     return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) + tonumber(ms) / 1000
 end
 
 -- Bring any "start --> end" string to one canonical form, so that timestamps
 -- coming from the original file, from the model output and from the cached
--- .translate.srt all end up using the same key.
+-- .译文.srt all end up using the same key.
 local function normalize_timestamp(timestamp)
     if type(timestamp) ~= "string" then return timestamp end
     local start_time, end_time = timestamp:match(TIMESTAMP_LINE)
@@ -396,29 +568,49 @@ local function normalize_timestamp(timestamp)
     return timestamp
 end
 
-local function get_current_sub()
-    local sub = mp.get_property_native("current-tracks/sub")
-    if sub then
-        if sub.external and not is_protocol(sub["external-filename"])
-        and sub["external-filename"]:lower():match("%.srt$") then
-            return sub["external-filename"]
+-- Give every subtitle entry a unique cache key. The timestamp alone is not
+-- enough: ASS files can contain two Dialogue lines with the exact same
+-- start/end times, and both need separate translations. Append the occurrence
+-- number of that timestamp inside the file (1, 2, ...).
+local function build_entry_keys(subtitles)
+    local keys = {}
+    local counts = {}
+    for i, sub in ipairs(subtitles or {}) do
+        local base = sub.timestamp and normalize_timestamp(sub.timestamp) or nil
+        if base then
+            local occ = (counts[base] or 0) + 1
+            counts[base] = occ
+            keys[i] = base .. "#" .. occ
         end
     end
-    return nil
+    return keys
+end
+
+-- Normalise a path for comparison (separators and case).
+local function norm_path(p)
+    if not p then return nil end
+    return p:gsub("\\", "/"):lower()
 end
 
 local function check_sub(sub_file)
-    local tracks = mp.get_property_native("track-list")
+    local tracks = mp.get_property_native("track-list") or {}
+    local wanted = norm_path(sub_file)
     local _, sub_title = utils.split_path(sub_file)
     for _, track in ipairs(tracks) do
-        local external_filename = track["external-filename"]
-        local track_title = track["title"]
-        if external_filename then
-            _, track_title = utils.split_path(external_filename)
-        end
-
-        if track["type"] == "sub" and track_title == sub_title then
-            return true, track["id"]
+        if track["type"] == "sub" then
+            local external_filename = track["external-filename"]
+            if external_filename then
+                -- Compare the full path first: another directory can hold a
+                -- sub with the same basename, and that is a different track.
+                if wanted and norm_path(external_filename) == wanted then
+                    return true, track["id"]
+                end
+            else
+                -- Embedded track: no file path to compare, fall back to title.
+                if track["title"] == sub_title then
+                    return true, track["id"]
+                end
+            end
         end
     end
     return false, nil
@@ -435,10 +627,6 @@ local ass_track_id = {}
 -- the old one goes away, so something is on screen the whole time.
 -- (Measured: sub-add returns with the new track already in track-list and
 -- selected; sub-remove of the previous id leaves the sid where it is.)
-local function norm_path(p)
-    if not p then return nil end
-    return p:gsub("\\", "/"):lower()
-end
 
 -- Which file a track id belongs to. Comparing file names instead of ids
 -- matters when the same file is loaded twice: check_sub() only ever returns
@@ -453,24 +641,41 @@ local function file_of_track(id)
     return nil
 end
 
-local function append_sub(sub_file, source_file)
+local function append_sub(sub_file, source_file, source_track_id)
     local prev_sid = mp.get_property("sid")
     local old_id = ass_track_id[sub_file]
     local prev_file = norm_path(file_of_track(tonumber(prev_sid)))
+
+    -- The .双语.ass may already be loaded from an earlier session (mpv's
+    -- sub-auto), so there is no ass_track_id entry yet. Find that existing
+    -- track by path so the refreshed copy can replace it instead of leaving a
+    -- duplicate behind.
+    if not old_id then
+        local wanted = norm_path(sub_file)
+        for _, track in ipairs(mp.get_property_native("track-list") or {}) do
+            if track.type == "sub" and track["external-filename"]
+                and norm_path(track["external-filename"]) == wanted then
+                old_id = track.id
+                break
+            end
+        end
+    end
 
     mp.commandv("sub-add", sub_file)
     local new_id = mp.get_property_number("sid")
     if not new_id then return end
 
     -- Keep the new track selected when: nothing was selected before, the
-    -- bilingual .ass was already on screen (a refresh), or the track on screen
-    -- was the very .srt being translated -- then showing the bilingual result
-    -- is what pressing the key was for. Any other track the user picked is
+    -- bilingual .ass was already on screen (a refresh), the track on screen
+    -- was the very subtitle being translated (external or embedded), or it
+    -- was the generated .ass itself. Any other track the user picked is
     -- left alone: a plain sub-add would steal the selection from it.
     local keep_new = not prev_sid or prev_sid == "no"
         or tonumber(prev_sid) == new_id
         or tonumber(prev_sid) == old_id
         or (prev_file and prev_file == norm_path(source_file))
+        or (prev_file and prev_file == norm_path(sub_file))
+        or (source_track_id and tonumber(prev_sid) == source_track_id)
     if not keep_new then
         mp.set_property("sid", prev_sid)
     end
@@ -516,15 +721,19 @@ local function write_file_atomic(path, content)
     -- Rename refused (file still open elsewhere): fall back to an in-place
     -- write rather than losing the update.
     file = io.open(path, "w")
-    if not file then return false end
+    if not file then
+        os.remove(tmp)
+        return false
+    end
     file:write(content)
     file:close()
+    os.remove(tmp)
     return true
 end
 
 -- Parse an .srt file into entries: the raw timestamp line (the translation
 -- cache key) plus start/end times in the .ass spelling, and the text. One
--- parser serves the source file, the cached .translate.srt and the bilingual
+-- parser serves the source file, the cached .译文.srt and the bilingual
 -- .ass generation -- the two parsers that used to share this work disagreed
 -- on entries without a trailing blank line, and every fix had to be made
 -- twice. Entries without a timestamp are kept but carry nil times; callers
@@ -553,10 +762,22 @@ local function parse_srt(file_path)
         index, timestamp, start_time, end_time, text = nil, nil, nil, nil, nil
     end
 
+    local first_line = true
     for line in file:lines() do
         line = line:gsub("[\r\n]+", "")
+        -- A UTF-8 BOM sits in front of the first index line; left in place it
+        -- turns "1" into "\239\187\1911", which matches neither a number nor
+        -- an empty line, so the BOM and index end up glued to the first
+        -- subtitle text.
+        if first_line then
+            first_line = false
+            line = line:gsub("^\239\187\191", "")
+        end
         local ts_start, ts_end = line:match(TIMESTAMP_LINE)
-        if line:match("^%d+$") then
+        -- A numeric line is an index only before the timestamp of an entry:
+        -- once inside an entry a number is subtitle text ("42") and treating
+        -- it as an index would drop that entry.
+        if line:match("^%d+$") and not timestamp and not text then
             flush()
             index = tonumber(line)
         elseif ts_start then
@@ -577,52 +798,252 @@ local function parse_srt(file_path)
     return subtitles
 end
 
+-- WebVTT cue timing: [HH:]MM:SS.mmm --> [HH:]MM:SS.mmm [settings...].
+-- Returns raw timestamps suitable for format_time(), or nil when the line
+-- is not a cue timing line (a subtitle payload may itself contain "-->") .
+local function vtt_timing(line)
+    local long = "(%d+:%d+:%d+[%.,]%d+)"
+    local short = "(%d+:%d+[%.,]%d+)"
+    local s, e = line:match("^%s*" .. long .. "%s*%-%-%>%s*" .. long)
+    if s then return s, e end
+    s, e = line:match("^%s*" .. long .. "%s*%-%-%>%s*" .. short)
+    if s then return s, e end
+    s, e = line:match("^%s*" .. short .. "%s*%-%-%>%s*" .. long)
+    if s then return s, e end
+    return line:match("^%s*" .. short .. "%s*%-%-%>%s*" .. short)
+end
+
+local function decode_vtt_entities(text)
+    return (text:gsub("&nbsp;", " ")
+                :gsub("&lrm;", ""):gsub("&rlm;", "")
+                :gsub("&quot;", '"'):gsub("&apos;", "'")
+                :gsub("&lt;", "<"):gsub("&gt;", ">")
+                :gsub("&amp;", "&"))
+end
+
+-- Parse WebVTT into the same entry shape as parse_srt(): headers, NOTE,
+-- STYLE and REGION blocks are skipped; cue identifiers and settings are
+-- ignored; HTML/WebVTT tags and common entities are cleaned from the payload.
+local function parse_vtt(file_path)
+    local file = io.open(file_path, "r")
+    if not file then
+        msg.error("Unable to open file: " .. file_path)
+        return nil
+    end
+    local subtitles = {}
+    local current = nil
+    local skip_block = false
+
+    local function flush()
+        if current then
+            local text = table.concat(current.lines, "\n")
+            text = strip_tags(text)
+            text = decode_vtt_entities(text)
+            text = trim(text)
+            if text ~= "" then
+                subtitles[#subtitles + 1] = make_subtitle_entry(
+                    #subtitles + 1, current.start, current.finish, text)
+            end
+        end
+        current = nil
+    end
+
+    local first_line = true
+    for line in file:lines() do
+        line = line:gsub("[\r\n]+$", "")
+        if first_line then
+            first_line = false
+            line = line:gsub("^\239\187\191", "")
+        end
+        local trimmed = trim(line)
+        if trimmed == "" then
+            flush()
+            skip_block = false
+        elseif trimmed:match("^WEBVTT") then
+            flush()
+            skip_block = true
+        elseif trimmed == "STYLE" or trimmed == "REGION"
+            or trimmed == "NOTE" or trimmed:match("^NOTE%s") then
+            flush()
+            skip_block = true
+        elseif not skip_block and trimmed:find("-->", 1, true) then
+            local start_raw, end_raw = vtt_timing(trimmed)
+            if start_raw and end_raw then
+                flush()
+                current = { start = start_raw, finish = end_raw, lines = {} }
+            elseif current then
+                table.insert(current.lines, line)
+            end
+        elseif current then
+            table.insert(current.lines, line)
+        end
+    end
+    flush()
+    file:close()
+    return subtitles
+end
+
+-- Standard ASS/SSA event columns. SSA uses "Marked" instead of "Layer", but
+-- the Start/End/Text positions are the same; a Format: line overrides this.
+local DEFAULT_ASS_EVENT_FIELDS = {
+    "layer", "start", "end", "style", "name",
+    "marginl", "marginr", "marginv", "effect", "text",
+}
+
+local function split_ass_fields(rest, count)
+    local values = {}
+    local tail = rest
+    for i = 1, count - 1 do
+        local value, next_tail = tail:match("^([^,]*),(.*)$")
+        if not value then return nil end
+        values[i] = value
+        tail = next_tail
+    end
+    values[count] = tail
+    return values
+end
+
+-- Parse ASS/SSA [Events] Dialogue lines. Styling and positioning are dropped;
+-- the text is cleaned of override blocks and \N/\n/\h escapes so it can go
+-- through the same translation and bilingual ASS pipeline as SRT/VTT.
+local function parse_ass(file_path)
+    local file = io.open(file_path, "r")
+    if not file then
+        msg.error("Unable to open file: " .. file_path)
+        return nil
+    end
+    local subtitles = {}
+    local section = ""
+    local event_fields = DEFAULT_ASS_EVENT_FIELDS
+    local event_index = {}
+
+    local function reset_event_fields(names)
+        event_fields = names
+        event_index = {}
+        for i, name in ipairs(event_fields) do
+            event_index[name] = i
+        end
+    end
+    reset_event_fields(DEFAULT_ASS_EVENT_FIELDS)
+
+    local function clean_ass_text(text)
+        text = strip_tags(text or "")
+        text = text:gsub("\\[Nn]", "\n"):gsub("\\h", " ")
+        return trim(text)
+    end
+
+    local first_line = true
+    for line in file:lines() do
+        line = line:gsub("[\r\n]+$", "")
+        if first_line then
+            first_line = false
+            line = line:gsub("^\239\187\191", "")
+        end
+        local trimmed = trim(line)
+        if trimmed:match("^%[.-%]%s*$") then
+            section = trimmed:lower()
+            if section == "[events]" then
+                reset_event_fields(DEFAULT_ASS_EVENT_FIELDS)
+            end
+        elseif section == "[events]" then
+            local lower = trimmed:lower()
+            if lower:match("^format%s*:") then
+                local fmt_rest = trimmed:match("^.-:(.*)$")
+                local names = {}
+                for item in ((fmt_rest or "") .. ","):gmatch("([^,]*),") do
+                    local name = trim(item):lower()
+                    if name ~= "" then names[#names + 1] = name end
+                end
+                if #names >= 2 then reset_event_fields(names) end
+            elseif lower:match("^dialogue%s*:") then
+                local dialogue_rest = trimmed:match("^.-:(.*)$")
+                local start_idx = event_index.start
+                local end_idx = event_index["end"]
+                local text_idx = event_index.text
+                if dialogue_rest and start_idx and end_idx and text_idx then
+                    local values = split_ass_fields(dialogue_rest, #event_fields)
+                    local start_raw = values and trim(values[start_idx])
+                    local end_raw = values and trim(values[end_idx])
+                    local text = values and clean_ass_text(values[text_idx])
+                    if start_raw and end_raw
+                        and start_raw:match("^%d+:%d+:%d+[%.,:]%d+$")
+                        and end_raw:match("^%d+:%d+:%d+[%.,:]%d+$")
+                        and text and text ~= "" then
+                        subtitles[#subtitles + 1] = make_subtitle_entry(
+                            #subtitles + 1, start_raw, end_raw, text)
+                    end
+                end
+            end
+        end
+    end
+    file:close()
+    return subtitles
+end
+
+local function parse_subtitle(file_path)
+    local ext = subtitle_ext(file_path)
+    if ext == "srt" then
+        return parse_srt(file_path)
+    elseif ext == "vtt" then
+        return parse_vtt(file_path)
+    elseif ext == "ass" or ext == "ssa" then
+        return parse_ass(file_path)
+    end
+    msg.error("Unsupported subtitle format: " .. tostring(file_path))
+    return nil
+end
+
 -- Generating ASS subtitles files
-local function generate_ass(subtitles_file)
-    local ass_name = string.format(".%s.ass", o.translate)
-    local translated_file = subtitles_file:gsub("%.srt$", ".translate.srt")
-    local merge_file = subtitles_file:gsub("%.srt$", ass_name)
+-- subtitles_file is what gets parsed (external subtitle or extracted temp
+-- .srt); base_file is what output names are derived from (same as source for
+-- external subtitles, the video path for embedded subtitles).
+local function generate_ass(subtitles_file, base_file, source_track_id)
+    base_file = base_file or subtitles_file
+    local translated_file = path_with_suffix(base_file, TRANSLATED_SUFFIX)
+    local merge_file = path_with_suffix(base_file, BILINGUAL_SUFFIX)
+    -- Refuse to write anything when the source path is not a supported
+    -- subtitle: using it as the output path would overwrite the source file.
+    if not translated_file or not merge_file then return end
 
     if not file_exists(subtitles_file) then return end
     -- The source file never changes during a translation, so parse it once and
     -- keep it: this function runs again on every refresh.
     local originals = originals_cache[subtitles_file]
     if not originals then
-        originals = parse_srt(subtitles_file)
+        originals = parse_subtitle(subtitles_file)
         originals_cache[subtitles_file] = originals
     end
     if not originals or #originals == 0 then return end
+    local original_keys = build_entry_keys(originals)
 
-    -- Index the translated lines by their start time, so that every original
-    -- line is always written out (untranslated ones fall back to the original
-    -- text) -- otherwise seeking to a part that is not translated yet shows
-    -- nothing at all.
+    -- Look translations up by the same occurrence-aware key the translation
+    -- pipeline uses, so simultaneous lines with identical timestamps keep
+    -- their own translations instead of overwriting each other.
     local trans_map = {}
     if next(translated_cache) ~= nil then
-        -- Reuse what is already in memory instead of re-reading the file.
-        -- translated_cache is keyed by the full "start --> end" line; the ass
-        -- writer needs the same key in parse_srt's "HH:MM:SS.cc" spelling.
-        -- Keyed by start AND end: two entries of an overlapping dialogue can
-        -- share a start time, and a start-only key made them clobber each
-        -- other's translation -- which of the two won depended on pairs()
-        -- iteration order, i.e. on pure chance.
         for key, text in pairs(translated_cache) do
             if text ~= "" then
-                local start_time = key:match("^(%d+:%d+:%d+[,%.]%d+)")
-                local end_time = key:match("%-%->%s*(%d+:%d+:%d+[,%.]%d+)")
-                if start_time and end_time then
-                    start_time = start_time:gsub(",", "."):sub(1, -2)
-                    end_time = end_time:gsub(",", "."):sub(1, -2)
-                    trans_map[start_time .. " --> " .. end_time] = text
-                end
+                trans_map[key] = text
             end
         end
     elseif file_exists(translated_file) then
         local translated = parse_srt(translated_file)
         if translated then
+            local seen = {}
             for _, t in ipairs(translated) do
-                if t.text and t.text ~= "" then
-                    trans_map[t.start_time .. " --> " .. t.end_time] = trim_trailing_punctuation(t.text)
+                local base = t.timestamp and normalize_timestamp(t.timestamp) or nil
+                if base and t.text and t.text ~= "" then
+                    local occ = (seen[base] or 0) + 1
+                    seen[base] = occ
+                    local key
+                    local idx = tonumber(t.index)
+                    if idx and originals[idx] and original_keys[idx]
+                        and normalize_timestamp(originals[idx].timestamp) == base then
+                        key = original_keys[idx]
+                    else
+                        key = base .. "#" .. occ
+                    end
+                    trans_map[key] = trim_trailing_punctuation(t.text)
                 end
             end
         end
@@ -655,13 +1076,14 @@ local function generate_ass(subtitles_file)
     out[#out + 1] = "[Events]\n"
     out[#out + 1] = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
 
-    for _, sub in ipairs(originals) do
+    for i, sub in ipairs(originals) do
         -- Entries without a timestamp cannot be looked up or written
         if sub.start_time and sub.end_time then
-            local original_text = to_ass_text(trim(sub.text))
+            local original_text = to_ass_text(trim(strip_tags(sub.text)))
 
             if original_text ~= "" then
-                local translate_text = trans_map[sub.start_time .. " --> " .. sub.end_time]
+                local key = original_keys[i]
+                local translate_text = key and trans_map[key]
                 translate_text = translate_text and to_ass_text(trim(translate_text)) or ""
 
                 if translate_text == "" or is_text_identical(translate_text, original_text) then
@@ -683,13 +1105,49 @@ local function generate_ass(subtitles_file)
     -- memcmp); hashing the content byte by byte in a Lua loop over a several
     -- hundred kilobyte file costs far more than the comparison it avoids.
     if last_ass_content[merge_file] == content then return end
-    last_ass_content[merge_file] = content
 
-    write_file_atomic(merge_file, content)
-    -- Pass the .srt being translated so the refresh can tell "the user is
+    if not write_file_atomic(merge_file, content) then
+        msg.error("Unable to write file: " .. tostring(merge_file))
+        return
+    end
+    last_ass_content[merge_file] = content
+    -- Pass the subtitle being translated so the refresh can tell "the user is
     -- watching the source" (switch to the bilingual result) from "the user
     -- picked some other track" (leave it alone).
-    append_sub(merge_file, subtitles_file)
+    append_sub(merge_file, subtitles_file, source_track_id)
+end
+
+-- Rebuild .译文.srt in source order once a run is done. Incremental appends
+-- happen in batch-completion order (parallel batches finish out of order), and
+-- cached lines make the running index disagree with the original numbering.
+local function rewrite_translated_srt(path, subtitles, entry_keys)
+    local out = {}
+    local written = 0
+    for i, sub in ipairs(subtitles) do
+        local key = entry_keys[i]
+        local text = key and translated_cache[key] or nil
+        local ts = sub.timestamp and normalize_timestamp(sub.timestamp) or nil
+        if key and ts and text and text ~= "" then
+            written = written + 1
+            -- Keep the source index: when duplicate timestamps exist, a
+            -- partial file can still be matched back to the right occurrence
+            -- instead of shifting every later duplicate by one.
+            out[#out + 1] = tostring(i)
+            out[#out + 1] = ts
+            out[#out + 1] = text
+            out[#out + 1] = ""
+        end
+    end
+    if written == 0 then
+        os.remove(path)
+        return true
+    end
+    local content = table.concat(out, "\n") .. "\n"
+    if not write_file_atomic(path, content) then
+        msg.error("Unable to write file: " .. tostring(path))
+        return false
+    end
+    return true
 end
 
 -- Sanity check on what the model sent back, before any of it is written to the
@@ -708,6 +1166,11 @@ local function validate_batch(results, sources)
     -- which a film reaches easily -- and a condemned batch is retried and, once
     -- the retry passes are used up, reported as permanently untranslated.
     local repeat_cap = math.max(4, math.ceil(#sources / 3))
+    -- Tiny "hot" batches (2~3 lines) can never reach repeat_cap, so a model
+    -- that collapses all of them into the same line would slip through: check
+    -- that separately. Only triggers when the source lines differ.
+    local small_batch = #sources > 1 and #sources <= 3
+    local first_out, all_same = nil, true
     local seen, echoed = {}, 0
     for i = 1, #sources do
         local t = results[i]
@@ -721,8 +1184,27 @@ local function validate_batch(results, sources)
         if seen[t] >= repeat_cap then
             return false, "repeated output"
         end
+        if small_batch then
+            if i == 1 then
+                first_out = t
+            elseif t ~= first_out then
+                all_same = false
+            end
+        end
         if t == sources[i] and not has_cjk(sources[i]) then
             echoed = echoed + 1
+        end
+    end
+    if small_batch and all_same then
+        local same_source = true
+        for i = 2, #sources do
+            if sources[i] ~= sources[1] then
+                same_source = false
+                break
+            end
+        end
+        if not same_source then
+            return false, "repeated output"
         end
     end
     if echoed == #sources and #sources > 1 then
@@ -826,16 +1308,40 @@ local function call_gpt_api(subtitles, callback, temperature)
         -- marked as "in translation" forever, in_progress_batches never came
         -- back down and the run hung below 100% with translating still true.
         if not success or not result or result.status ~= 0 then
-            msg.info("API request failed: " .. ((result and result.stderr) or error or "Unknown error"))
+            local detail = (result and result.stderr) or error or ""
+            if detail == "" and result and result.stdout and result.stdout ~= "" then
+                detail = tostring(result.stdout):gsub("%s+", " ")
+            end
+            msg.info("API request failed: " .. (detail ~= "" and detail or "Unknown error"))
             callback(nil)
             return
         end
 
         local response = utils.parse_json(result.stdout)
-        if response and response.choices and #response.choices > 0 then
-            callback(response.choices[1].message.content)
+        local content = nil
+        if type(response) == "table" and type(response.choices) == "table"
+            and #response.choices > 0 then
+            local choice = response.choices[1]
+            local message = type(choice) == "table" and choice.message or nil
+            if type(message) == "table" and type(message.content) == "string" then
+                content = message.content
+            end
+        end
+        if content then
+            callback(content)
         else
-            msg.info("Unable to parse API response")
+            local detail
+            if type(response) == "table" and type(response.error) == "table" then
+                detail = response.error.message or response.error.type
+            elseif type(response) == "table" and type(response.choices) == "table"
+                and #response.choices > 0 then
+                detail = "choices[1].message.content 缺失或不是字符串"
+            end
+            if not detail or detail == "" then
+                detail = tostring(result.stdout or ""):gsub("%s+", " ")
+                if #detail > 300 then detail = detail:sub(1, 300) .. "..." end
+            end
+            msg.info("API response unusable: " .. tostring(detail ~= "" and detail or "empty response"))
             callback(nil)
         end
     end)
@@ -846,7 +1352,8 @@ local function call_gpt_api(subtitles, callback, temperature)
 end
 
 -- Translate subtitles and write to file
-local function translate_and_write(subtitles, subtitles_file)
+local function translate_and_write(subtitles, subtitles_file, base_file, source_track_id)
+    base_file = base_file or subtitles_file
     local batch_size = math.max(1, math.floor(tonumber(o.batch_size) or 20))
     -- Mutable: lowered automatically when the server starts rejecting requests
     local parallel_cap = math.max(1, math.floor(tonumber(o.max_parallel) or 4))
@@ -854,7 +1361,8 @@ local function translate_and_write(subtitles, subtitles_file)
     -- delay_between_calls infinite and mp.add_timeout() would be handed "inf".
     local max_calls_per_minute = math.max(1, math.floor(tonumber(o.api_rate) or 15))
     local delay_between_calls = 60 / max_calls_per_minute
-    local translated_file = subtitles_file:gsub("%.srt$", ".translate.srt")
+    local translated_file = path_with_suffix(base_file, TRANSLATED_SUFFIX)
+    if not translated_file then return end
     local retry_pass = 0
     local failed_batches = 0
     -- Rejection attempts per lone-line batch: halving stops at len==1, so a
@@ -871,6 +1379,11 @@ local function translate_and_write(subtitles, subtitles_file)
     -- Mutable: retries run cooler, which cuts down on the wild rewordings
     local cur_temperature = o.api_temperature
     local last_pct = 0
+    -- Running count of entries in translated_cache (including ones reused
+    -- from an earlier run), so progress does not walk the whole cache after
+    -- every batch.
+    local done_count = 0
+    for _ in pairs(translated_cache) do done_count = done_count + 1 end
     local pump  -- declared here so the async callbacks below can call it
     -- The run this closure belongs to; see run_epoch
     local my_epoch = run_epoch
@@ -888,7 +1401,7 @@ local function translate_and_write(subtitles, subtitles_file)
         end
         failed_batches = failed_batches + 1
         if failed_batches >= 2 then
-            batch_size = math.max(10, math.floor(batch_size / 2))
+            batch_size = math.max(1, math.floor(batch_size / 2))
             parallel_cap = math.max(1, math.floor(parallel_cap / 2))
             cur_temperature = math.min(cur_temperature, 0.2)
             failed_batches = 0
@@ -927,7 +1440,7 @@ local function translate_and_write(subtitles, subtitles_file)
     local ass_dirty = false
     local flush_timer
     local last_flush = 0
-    local function flush_ass(file)
+    local function flush_ass()
         flush_timer = nil
         -- This timer can outlive the file it was started for: writing that
         -- .ass now would re-add its track (append_sub) to whatever file has
@@ -936,34 +1449,33 @@ local function translate_and_write(subtitles, subtitles_file)
         last_flush = mp.get_time()
         if ass_dirty then
             ass_dirty = false
-            generate_ass(file)
+            generate_ass(subtitles_file, base_file, source_track_id)
         end
     end
     -- immediate: the batch that just came back covers the position currently
     -- on screen, so the user is waiting on this exact text -- skip the
     -- coalescing wait and rewrite the .ass right away.
-    local function request_ass(file, immediate)
+    local function request_ass(immediate)
         ass_dirty = true
         if immediate then
             if flush_timer then flush_timer:kill() end
             flush_timer = nil
-            flush_ass(file)
+            flush_ass()
             return
         end
         if flush_timer then return end
         local remaining = refresh_interval - (mp.get_time() - last_flush)
-        flush_timer = mp.add_timeout(math.max(0.05, remaining), function() flush_ass(file) end)
+        flush_timer = mp.add_timeout(math.max(0.05, remaining), flush_ass)
     end
 
     -- Parsed once per run: the timestamps never change, but sort_queue() asks
     -- for the time range of every pending batch on every pump, and the batch
     -- builder and the missing-lines scan ask for the key of every entry on
     -- every pass -- all of that used to re-parse the timestamp strings.
-    local entry_keys = {}
+    local entry_keys = build_entry_keys(subtitles)
     local entry_times = {}
     for i, s in ipairs(subtitles) do
         local ts = s.timestamp
-        entry_keys[i] = ts and normalize_timestamp(ts) or nil
         local st = ts and ts:match("^(%d+:%d+:%d+[,%.]%d+)")
         local en = ts and ts:match("%-%->%s*(%d+:%d+:%d+[,%.]%d+)")
         entry_times[i] = {
@@ -1026,6 +1538,7 @@ local function translate_and_write(subtitles, subtitles_file)
         -- every translated line back to the entry it belongs to.
         local batch_keys = {}
         local batch_sources = {}
+        local batch_positions = {}
         for i = batch_start_index, end_index do
             local subtitle = subtitles[i]
             local key = entry_keys[i]
@@ -1040,13 +1553,16 @@ local function translate_and_write(subtitles, subtitles_file)
                 -- original and save the tokens
                 if is_noop_text(one_line) then
                     translated_cache[key] = one_line
+                    done_count = done_count + 1
                 elseif content_cache[one_line] then
                     -- Repeated line: reuse the earlier translation, no request
                     translated_cache[key] = content_cache[one_line]
+                    done_count = done_count + 1
                 else
                     table.insert(batch, #batch_keys + 1 .. " | " .. one_line)
                     table.insert(batch_keys, key)
                     table.insert(batch_sources, one_line)
+                    table.insert(batch_positions, i)
                     progress_cache[key] = true  -- Mark as in translation
                 end
             end
@@ -1188,9 +1704,11 @@ local function translate_and_write(subtitles, subtitles_file)
                 return
             end
 
-            -- Write the translated subtitles to the file
+            -- Write the translated subtitles to the file. The temporary appends are
+            -- rebuilt into a sorted .译文.srt when the whole run finishes; here
+            -- we keep each entry's real source position and timestamp instead of
+            -- batch-local numbering so the partial file is still a valid cache.
             local latest_content = {}
-            local current_index = batch_start_index
             for k = 1, #batch_keys do
                 latest_content[batch_keys[k]] = results[k]
                 -- Cache the translated result
@@ -1200,12 +1718,14 @@ local function translate_and_write(subtitles, subtitles_file)
                 -- Remove from the in-progress cache
                 progress_cache[batch_keys[k]] = nil
                 -- Write to file
-                file:write(current_index .. "\n")
-                file:write(batch_keys[k] .. "\n")
+                local pos = batch_positions[k]
+                local ts = normalize_timestamp(subtitles[pos].timestamp)
+                file:write(pos .. "\n")
+                file:write(ts .. "\n")
                 file:write(results[k] .. "\n\n")
-                current_index = current_index + 1
             end
             file:close()
+            done_count = done_count + #batch_keys
 
             -- Lines the model dropped would stay marked as "in translation"
             -- forever and never be picked up again -- release them so the
@@ -1216,8 +1736,6 @@ local function translate_and_write(subtitles, subtitles_file)
                 end
             end
 
-            local done_count = 0
-            for _ in pairs(translated_cache) do done_count = done_count + 1 end
             msg.info(string.format("Translated %d/%d lines (batch %d-%d)",
                 done_count, #subtitles, batch_start_index, end_index))
 
@@ -1238,7 +1756,7 @@ local function translate_and_write(subtitles, subtitles_file)
                 local e = entry_times[end_index].finish
                 immediate = pos >= s - 1 and pos <= e + 1
             end
-            request_ass(subtitles_file, immediate)
+            request_ass(immediate)
 
             -- Update in-progress batch count
             in_progress_batches = in_progress_batches - 1
@@ -1358,11 +1876,16 @@ local function translate_and_write(subtitles, subtitles_file)
             ass_dirty = false
 
             msg.info("Subtitle translation completed!")
-            -- Only now that the .srt is complete: added without "auto" it would
-            -- take over the selection from the bilingual .ass.
-            add_sub_once(translated_file)
-            generate_ass(subtitles_file)
+            -- Rebuild the cache file in source order, then add it without
+            -- "auto" so it does not take over the selection from the
+            -- bilingual .ass.
+            rewrite_translated_srt(translated_file, subtitles, entry_keys)
+            if file_exists(translated_file) then
+                add_sub_once(translated_file)
+            end
+            generate_ass(subtitles_file, base_file, source_track_id)
 
+            seek_pump = nil
             translating = false
             if missing > 0 then
                 mp.osd_message(string.format("字幕翻译完成，但有 %d 条未能翻译（请检查 AI 服务）", missing), 6)
@@ -1427,48 +1950,761 @@ local function translate_and_write(subtitles, subtitles_file)
     pump()
 end
 
--- Translate .srt file
-local function translate_srt_file(subtitles_file)
-    if translating then
-        mp.osd_message("字幕翻译正在进行中", 3)
+-- Return the local path of the video currently being played, or nil for
+-- network/stream sources.
+local function current_local_video_path()
+    local path = mp.get_property("path")
+    if not path or is_protocol(path) then return nil end
+    local dir, filename = utils.split_path(path)
+    if dir == "" then
+        local cwd = mp.get_property("working-directory")
+        if cwd and cwd ~= "" then
+            return utils.join_path(cwd, filename)
+        end
+    end
+    return utils.join_path(dir, filename)
+end
+
+local function is_bitmap_subtitle_codec(codec)
+    local c = tostring(codec or ""):lower()
+    return c:find("pgs", 1, true) ~= nil
+        or c:find("dvd_subtitle", 1, true) ~= nil
+        or c:find("dvb_subtitle", 1, true) ~= nil
+        or c:find("xsub", 1, true) ~= nil
+        or c:find("vobsub", 1, true) ~= nil
+        or c:find("dvb_teletext", 1, true) ~= nil
+end
+
+local function path_without_extension(path)
+    if type(path) ~= "string" then return nil end
+    return path:match("^(.*)%.[%w]+$") or path
+end
+
+-- Remember the external subtitle path used for an output base (path without
+-- its last extension), so retranslate does not have to guess by format order.
+local function remember_external_source(source_path)
+    local base = path_without_extension(source_path)
+    if base then
+        last_source_by_base[norm_path(base)] = { kind = "external", path = source_path }
+    end
+end
+
+-- Find an original external subtitle sitting next to a generated output
+-- (xxx.双语.ass / xxx.译文.srt) when one of those output tracks is currently
+-- selected.
+local function find_source_for_base(base)
+    if type(base) ~= "string" then return nil end
+    for _, ext in ipairs({"srt", "vtt", "ass", "ssa"}) do
+        local candidate = base .. "." .. ext
+        if file_exists(candidate) then return candidate end
+    end
+    return nil
+end
+
+local function find_subtitle_track_by_id(id)
+    if id == nil then return nil end
+    for _, track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type == "sub" and track.id == id then return track end
+    end
+    return nil
+end
+
+-- Resolve an embedded text subtitle track for a local video, preferring the
+-- remembered/current track id when given.
+local function resolve_embedded_source(video_path, preferred_id, show_errors)
+    if not video_path then return nil end
+    local base_key = norm_path(path_without_extension(video_path))
+    local preferred = preferred_id or last_embedded_track_by_base[base_key]
+    local candidate = nil
+    for _, track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type == "sub" and not track.external and track["ff-index"] then
+            if is_bitmap_subtitle_codec(track.codec) then
+                if preferred and track.id == preferred then
+                    if show_errors then
+                        mp.osd_message("当前内嵌字幕是图形字幕，暂不支持翻译", 5)
+                        msg.error("Embedded subtitle is bitmap: " .. tostring(track.codec))
+                    end
+                    return nil
+                end
+            elseif preferred and track.id == preferred then
+                candidate = track
+                break
+            elseif not candidate then
+                candidate = track
+            end
+        end
+    end
+    if not candidate then
+        if show_errors then
+            mp.osd_message("当前视频没有可提取的内嵌文本字幕", 5)
+            msg.error("No embedded text subtitle track found")
+        end
+        return nil
+    end
+    last_embedded_track_by_base[base_key] = candidate.id
+    last_source_by_base[base_key] = { kind = "embedded", track_id = candidate.id }
+    return {
+        embedded = true,
+        track = candidate,
+        track_id = candidate.id,
+        keep_track_id = candidate.id,
+        base = video_path,
+    }
+end
+
+-- Decide what subtitle to translate. Supported external subtitles win when
+-- selected; generated outputs are mapped back to their original source;
+-- embedded text tracks are extracted to a temporary .srt by ffmpeg.
+local function resolve_current_source(show_errors, allow_fallback)
+    local cur = mp.get_property_native("current-tracks/sub")
+    local track = cur and (find_subtitle_track_by_id(cur.id) or cur) or nil
+
+    if track then
+        local fname = track["external-filename"]
+        if track.external and fname then
+            if is_generated_output(fname) then
+                local base = output_base_of_generated(fname)
+                local base_key = base and norm_path(base)
+                local remembered = base_key and last_source_by_base[base_key]
+                if remembered then
+                    if remembered.kind == "external" then
+                        local path = remembered.path
+                        if file_exists(path) and not is_generated_output(path)
+                            and subtitle_ext(path) then
+                            return { path = path, base = path,
+                                     track_id = track.id, keep_track_id = track.id }
+                        end
+                    elseif remembered.kind == "embedded" then
+                        local video = current_local_video_path()
+                        if video and base
+                            and norm_path(path_without_extension(video)) == base_key then
+                            local source = resolve_embedded_source(video, remembered.track_id, show_errors)
+                            if source then
+                                source.keep_track_id = track.id
+                                return source
+                            end
+                        end
+                    end
+                end
+                local original = base and find_source_for_base(base)
+                if original then
+                    remember_external_source(original)
+                    return { path = original, base = original,
+                             track_id = track.id, keep_track_id = track.id }
+                end
+                local video = current_local_video_path()
+                if video and base and norm_path(path_without_extension(video)) == norm_path(base) then
+                    local source = resolve_embedded_source(video, nil, show_errors)
+                    if source then
+                        source.keep_track_id = track.id
+                        return source
+                    end
+                    return nil
+                end
+                if show_errors then
+                    mp.osd_message("当前显示的是已生成的译文，找不到对应原字幕", 5)
+                    msg.error("Generated subtitle selected but no original source found: " .. tostring(fname))
+                end
+                return nil
+            end
+            if not is_protocol(fname) and subtitle_ext(fname) then
+                remember_external_source(fname)
+                return { path = fname, base = fname,
+                         track_id = track.id, keep_track_id = track.id }
+            end
+            if show_errors then
+                mp.osd_message("只支持 .srt、.vtt、.ass、.ssa 字幕", 5)
+                msg.error("Unsupported external subtitle format: " .. tostring(fname))
+            end
+            return nil
+        end
+
+        if not track.external then
+            if is_bitmap_subtitle_codec(track.codec) then
+                if show_errors then
+                    mp.osd_message("当前内嵌字幕是图形字幕，暂不支持翻译", 5)
+                    msg.error("Embedded subtitle is bitmap: " .. tostring(track.codec))
+                end
+                return nil
+            end
+            local video = current_local_video_path()
+            if not video then
+                if show_errors then
+                    mp.osd_message("当前视频不是本地文件，无法提取内嵌字幕", 5)
+                    msg.error("Cannot extract embedded subtitle from non-local source")
+                end
+                return nil
+            end
+            local base_key = norm_path(path_without_extension(video))
+            last_embedded_track_by_base[base_key] = track.id
+            last_source_by_base[base_key] = { kind = "embedded", track_id = track.id }
+            return {
+                embedded = true,
+                track = track,
+                track_id = track.id,
+                keep_track_id = track.id,
+                base = video,
+            }
+        end
+    end
+
+    if allow_fallback then
+        -- No subtitle track selected: for auto-translate find the first
+        -- supported external subtitle, then the first embedded text track.
+        for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+            if t.type == "sub" and t.external then
+                local fname = t["external-filename"]
+                if fname and not is_protocol(fname) and subtitle_ext(fname)
+                    and not is_generated_output(fname) then
+                    remember_external_source(fname)
+                    return { path = fname, base = fname,
+                             track_id = t.id, keep_track_id = t.id }
+                end
+            end
+        end
+        local video = current_local_video_path()
+        if video then
+            local source = resolve_embedded_source(video, nil, show_errors)
+            if source then return source end
+        end
+    end
+
+    if show_errors then
+        mp.osd_message("当前没有可翻译的字幕", 5)
+        msg.error("No supported subtitle is currently selected")
+    end
+    return nil
+end
+
+-- Preflight the OpenAI-compatible API before starting a translation: catch
+-- LM Studio being off, a wrong URL/port, or api_mode not being loaded, with
+-- one clear error instead of queueing batches that all fail and retry.
+local function api_models_url()
+    local api_url = tostring(o.api_url or "")
+    local base = api_url:match("^(.*)/chat/completions/?$")
+    if base then return base .. "/models" end
+    return nil
+end
+
+local function check_api_ready(callback)
+    local models_url = api_models_url()
+    if not models_url then
+        callback(false, "api_url 无法推导出 /models 地址", "config")
+        return
+    end
+    local timeout = tonumber(o.api_timeout) or 10
+    if timeout <= 0 then timeout = 10 end
+    timeout = math.min(timeout, 10)
+    local args = {
+        "curl", "-sS", "--max-time", tostring(timeout),
+        "-H", "Authorization: Bearer " .. tostring(o.api_key or ""),
+        "-w", "\n__HTTP_STATUS__%{http_code}",
+        models_url,
+    }
+    local epoch_before = run_epoch
+    local cancel
+    cancel = mp.command_native_async({
+        name = "subprocess",
+        args = args,
+        capture_stdout = true,
+        capture_stderr = true,
+    }, function(success, result, error)
+        if cancel then
+            for i = #active_cancels, 1, -1 do
+                if active_cancels[i] == cancel then
+                    table.remove(active_cancels, i)
+                end
+            end
+        end
+        if epoch_before ~= run_epoch then return end
+        if not success or not result or result.status ~= 0 then
+            local status = result and result.status
+            local detail
+            local reason = "curl"
+            if status == 7 then
+                detail = "无法连接 API 服务（请确认本地 AI 服务已启动）"
+                reason = "connect"
+            elseif status == 28 then
+                detail = "API 预检请求超时"
+                reason = "timeout"
+            elseif status == 6 then
+                detail = "无法解析 API 地址"
+                reason = "resolve"
+            else
+                detail = tostring((result and result.stderr) or error or "")
+                detail = detail:gsub("%s+", " ")
+                if #detail > 160 then detail = detail:sub(1, 160) .. "..." end
+                if detail == "" then detail = "curl 请求失败" end
+            end
+            callback(false, detail, reason)
+            return
+        end
+        local stdout = tostring(result.stdout or "")
+        local body, code = stdout:match("^(.*)\n__HTTP_STATUS__(%d%d%d)%s*$")
+        if not code then
+            callback(false, "API 预检响应格式异常", "response")
+            return
+        end
+        code = tonumber(code) or 0
+        if code < 200 or code >= 300 then
+            local detail = tostring(body or ""):gsub("%s+", " ")
+            if #detail > 160 then detail = detail:sub(1, 160) .. "..." end
+            if code == 401 or code == 403 then
+                callback(false, "API key 被拒绝 (HTTP " .. code .. ")", "http")
+            else
+                callback(false, "AI 服务返回 HTTP " .. code .. (detail ~= "" and (": " .. detail) or ""), "http")
+            end
+            return
+        end
+        local response = utils.parse_json(body or "")
+        if type(response) ~= "table" or type(response.data) ~= "table" then
+            callback(false, "AI 服务返回的模型列表格式无法识别", "response")
+            return
+        end
+        local available, found = {}, false
+        for _, item in ipairs(response.data) do
+            if type(item) == "table" and item.id ~= nil then
+                local id = tostring(item.id)
+                available[#available + 1] = id
+                if id == tostring(o.api_mode) then found = true end
+            end
+        end
+        if #available == 0 then
+            callback(false, "AI 服务没有已加载的模型", "model")
+            return
+        end
+        if not found then
+            local list = table.concat(available, ", ")
+            if #list > 140 then list = list:sub(1, 140) .. "..." end
+            callback(false, "模型 " .. tostring(o.api_mode) .. " 不可用（当前可用: " .. list .. "）", "model")
+            return
+        end
+        callback(true)
+    end)
+    table.insert(active_cancels, cancel)
+end
+
+local function make_temp_subtitle_path()
+    local temp_dir = os.getenv("TEMP") or os.getenv("TMP") or "."
+    temp_subtitle_counter = temp_subtitle_counter + 1
+    local pid = tostring(mp.get_property("pid") or "0")
+    local name = string.format("mpv-sub-translate-%s-%d-%d.srt",
+        pid, os.time(), temp_subtitle_counter)
+    return utils.join_path(temp_dir, name)
+end
+
+local function remove_temp_subtitle_file(path)
+    if not path then return end
+    for i = #embedded_temp_files, 1, -1 do
+        if embedded_temp_files[i] == path then
+            table.remove(embedded_temp_files, i)
+            os.remove(path)
+            return
+        end
+    end
+end
+
+-- Locate an executable on the system PATH. Windows PATH entries use ';' as
+-- separator and usually omit the .exe suffix.
+local function find_executable_on_path(name)
+    local env_path = os.getenv("PATH") or os.getenv("Path") or os.getenv("path")
+    if not env_path or env_path == "" then return nil end
+    local is_windows = package.config:sub(1, 1) == "\\"
+    local sep = is_windows and ";" or ":"
+    local names = {name}
+    if is_windows and not name:lower():match("%.exe$") then
+        names = {name .. ".exe", name}
+    end
+    for dir in env_path:gmatch("[^" .. sep .. "]+") do
+        dir = dir:gsub('^"', ''):gsub('"$', '')
+        dir = trim(dir)
+        if dir ~= "" then
+            local last = dir:sub(-1)
+            local prefix = dir
+            if last ~= "\\" and last ~= "/" then
+                prefix = dir .. (is_windows and "\\" or "/")
+            end
+            for _, exe in ipairs(names) do
+                local candidate = prefix .. exe
+                if file_exists(candidate) then return candidate end
+            end
+        end
+    end
+    return nil
+end
+
+-- Empty ffmpeg_path (default) means detect ffmpeg from PATH; a non-empty
+-- value is a custom executable path/name override.
+local function resolve_ffmpeg()
+    local configured = trim(tostring(o.ffmpeg_path or ""))
+    local is_windows = package.config:sub(1, 1) == "\\"
+    if configured ~= "" then
+        if file_exists(configured) then return configured end
+        if is_windows and not configured:lower():match("%.exe$")
+            and file_exists(configured .. ".exe") then
+            return configured .. ".exe"
+        end
+        if not configured:find("[/\\]") then
+            local found = find_executable_on_path(configured)
+            if found then return found end
+            return nil, "PATH 环境变量中找不到 " .. configured
+                .. "，请在 sub_translate_AI.conf 的 ffmpeg_path 填写完整路径"
+        end
+        return nil, "配置的 ffmpeg_path 不存在: " .. configured
+    end
+    local found = find_executable_on_path("ffmpeg")
+    if found then return found end
+    return nil, "PATH 环境变量中找不到 ffmpeg，请安装并加入 PATH，"
+        .. "或在 sub_translate_AI.conf 的 ffmpeg_path 填写完整路径"
+end
+
+-- True when api_url points at the local machine (where `lms server start`
+-- can actually help).
+local function api_is_local()
+    local url = tostring(o.api_url or "")
+    local host = url:match("^%a[%w+.-]*://%[([^%]]+)%]")
+        or url:match("^%a[%w+.-]*://([^/:]+)")
+    if not host then return false end
+    host = host:lower()
+    return host == "localhost" or host == "127.0.0.1" or host == "::1"
+end
+
+local function api_explicit_port()
+    local url = tostring(o.api_url or "")
+    local port = url:match("^%a[%w+.-]*://%[[^%]]+%]:(%d+)")
+        or url:match("^%a[%w+.-]*://[^/:]+:(%d+)")
+    return port and tonumber(port) or nil
+end
+
+-- Locate the LM Studio CLI: PATH first, then the default per-user install
+-- location (%USERPROFILE%\.lmstudio\bin\lms.exe on Windows).
+local function resolve_lms_cli()
+    local found = find_executable_on_path("lms")
+    if found then return found end
+    local home = os.getenv("USERPROFILE") or os.getenv("HOME")
+    if home and home ~= "" then
+        local is_windows = package.config:sub(1, 1) == "\\"
+        local sep = is_windows and "\\" or "/"
+        local name = is_windows and "lms.exe" or "lms"
+        local candidate = home .. sep .. ".lmstudio" .. sep .. "bin" .. sep .. name
+        if file_exists(candidate) then return candidate end
+    end
+    return nil, "auto_start_command 为空，且找不到 lms 命令；请确认已安装 LM Studio 并把 lms 加入 PATH，"
+        .. "或在 sub_translate_AI.conf 的 auto_start_command 填写本地模型服务的启动命令"
+end
+
+-- Split a Windows command line into argv for direct CreateProcess. mpv quotes
+-- subprocess args with CRT rules, which cmd.exe /c does not understand when
+-- the command itself contains quoted paths. Run the executable directly
+-- instead (or via `call` for .cmd/.bat wrappers).
+local function split_windows_command(cmd)
+    local args = {}
+    local cur = {}
+    local in_quotes = false
+    for i = 1, #cmd do
+        local c = cmd:sub(i, i)
+        if c == '"' then
+            in_quotes = not in_quotes
+        elseif (c == " " or c == "\t") and not in_quotes then
+            if #cur > 0 then
+                args[#args + 1] = table.concat(cur)
+                cur = {}
+            end
+        else
+            cur[#cur + 1] = c
+        end
+    end
+    if #cur > 0 then args[#args + 1] = table.concat(cur) end
+    return args
+end
+
+-- Start a local OpenAI-compatible model service and poll /models until the
+-- configured api_mode is available. auto_start_command can be any shell
+-- command; when it is empty, fall back to LM Studio's `lms server start`.
+-- Polling starts as soon as the command launches, so long-running commands
+-- such as `ollama serve` or `llama-server` do not block the wait.
+local function start_local_service_and_wait(callback)
+    local timeout = tonumber(o.auto_start_timeout) or 30
+    timeout = math.max(5, math.min(300, math.floor(timeout)))
+    local command = trim(tostring(o.auto_start_command or ""))
+    local is_windows = package.config:sub(1, 1) == "\\"
+    local args, label, capture
+    if command ~= "" then
+        if is_windows then
+            local parsed = split_windows_command(command)
+            if #parsed == 0 then
+                callback(false, "auto_start_command 为空或无法解析")
+                return
+            end
+            local exe_lower = parsed[1]:lower()
+            if exe_lower:match("%.cmd$") or exe_lower:match("%.bat$") then
+                args = { "cmd.exe", "/d", "/s", "/c", "call" }
+                for _, v in ipairs(parsed) do args[#args + 1] = v end
+            else
+                args = parsed
+            end
+        else
+            args = { "sh", "-c", command }
+        end
+        label = "本地模型服务"
+        capture = false
+        msg.info("Starting local model service with auto_start_command: " .. command)
+        mp.osd_message("正在启动本地模型服务...", timeout)
+    else
+        local lms, lms_err = resolve_lms_cli()
+        if not lms then
+            callback(false, lms_err)
+            return
+        end
+        args = { lms, "server", "start" }
+        local port = api_explicit_port()
+        if port then
+            args[#args + 1] = "-p"
+            args[#args + 1] = tostring(port)
+        end
+        label = "LM Studio"
+        capture = true
+        msg.info("Starting LM Studio server: " .. lms .. " (auto_start_command is empty)")
+        mp.osd_message("正在启动 LM Studio...", timeout)
+    end
+
+    local epoch_before = run_epoch
+    local finished = false
+    local cancel
+    local timeout_timer
+    local poll_timer
+
+    local function cleanup_cancel()
+        if not cancel then return end
+        for i = #active_cancels, 1, -1 do
+            if active_cancels[i] == cancel then
+                table.remove(active_cancels, i)
+            end
+        end
+        cancel = nil
+    end
+
+    local function finish(ok, detail)
+        if finished then return end
+        finished = true
+        if timeout_timer then
+            timeout_timer:kill()
+            timeout_timer = nil
+        end
+        if poll_timer then
+            poll_timer:kill()
+            poll_timer = nil
+        end
+        if ok then
+            -- A long-running server command may still be running. Leave it
+            -- alive and stop tracking it so unloading a video does not kill it.
+            cleanup_cancel()
+        else
+            local active_cancel = cancel
+            cleanup_cancel()
+            if type(active_cancel) == "function" then
+                active_cancel()
+            elseif active_cancel then
+                mp.abort_async_command(active_cancel)
+            end
+        end
+        if epoch_before ~= run_epoch then return end
+        callback(ok, detail)
+    end
+
+    cancel = mp.command_native_async({
+        name = "subprocess",
+        args = args,
+        capture_stdout = capture,
+        capture_stderr = capture,
+        playback_only = false,
+    }, function(success, result, error)
+        cleanup_cancel()
+        if finished then return end
+        if epoch_before ~= run_epoch then
+            finish(false, label .. " 启动已取消")
+            return
+        end
+        local status = result and result.status
+        if not success or not result or status ~= 0 then
+            local detail = ""
+            if capture and result then
+                detail = tostring(result.stderr or "")
+                if detail == "" then detail = tostring(result.stdout or "") end
+            end
+            if detail == "" then detail = tostring(error or "") end
+            detail = detail:gsub("%s+", " ")
+            if #detail > 200 then detail = detail:sub(1, 200) .. "..." end
+            local text
+            if status == -3 then
+                text = label .. " 启动命令无法执行（请检查路径和参数）"
+            elseif status and status ~= 0 then
+                text = label .. " 启动命令失败（退出码 " .. tostring(status) .. "）"
+            else
+                text = label .. " 启动命令失败"
+            end
+            if detail ~= "" then text = text .. ": " .. detail end
+            finish(false, text)
+            return
+        end
+        msg.info(label .. " start command completed; waiting for API to be ready")
+    end)
+    table.insert(active_cancels, cancel)
+
+    local deadline = mp.get_time() + timeout
+    local function poll()
+        if finished or epoch_before ~= run_epoch then return end
+        check_api_ready(function(ok, detail, reason)
+            if finished or epoch_before ~= run_epoch then return end
+            if ok then
+                finish(true)
+                return
+            end
+            if (reason == "connect" or reason == "timeout") and mp.get_time() < deadline then
+                poll_timer = mp.add_timeout(0.5, function()
+                    poll_timer = nil
+                    poll()
+                end)
+                return
+            end
+            finish(false, detail)
+        end)
+    end
+
+    poll_timer = mp.add_timeout(0.2, function()
+        poll_timer = nil
+        poll()
+    end)
+
+    timeout_timer = mp.add_timeout(timeout, function()
+        timeout_timer = nil
+        finish(false, "等待本地模型服务就绪超时（" .. tostring(timeout)
+            .. " 秒），请检查 auto_start_command、api_url 和模型是否可用")
+    end)
+end
+
+local function extract_embedded_subtitle(source, callback)
+    local track = source.track
+    if not track or not track["ff-index"] then
+        callback(nil, "内嵌字幕轨道缺少 ff-index")
+        return
+    end
+    local ffmpeg, ffmpeg_err = resolve_ffmpeg()
+    if not ffmpeg then
+        callback(nil, ffmpeg_err)
+        return
+    end
+    msg.debug("Using ffmpeg: " .. ffmpeg)
+    local out_path = make_temp_subtitle_path()
+    local args = {
+        ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", source.base,
+        "-map", "0:" .. tostring(track["ff-index"]),
+        "-c:s", "srt", "-f", "srt", out_path,
+    }
+    local epoch_before = run_epoch
+    local cancel
+    cancel = mp.command_native_async({
+        name = "subprocess",
+        args = args,
+        capture_stdout = true,
+        capture_stderr = true,
+    }, function(success, result, error)
+        if cancel then
+            for i = #active_cancels, 1, -1 do
+                if active_cancels[i] == cancel then
+                    table.remove(active_cancels, i)
+                end
+            end
+        end
+        if epoch_before ~= run_epoch then
+            os.remove(out_path)
+            return
+        end
+        if not success or not result or result.status ~= 0 or not file_exists(out_path) then
+            local detail = tostring((result and result.stderr) or error or "")
+            detail = detail:gsub("%s+", " ")
+            if #detail > 200 then detail = detail:sub(1, 200) .. "..." end
+            os.remove(out_path)
+            callback(nil, detail ~= "" and detail or "ffmpeg 提取失败")
+            return
+        end
+        embedded_temp_files[#embedded_temp_files + 1] = out_path
+        callback(out_path, nil)
+    end)
+    table.insert(active_cancels, cancel)
+end
+
+-- Parse a source subtitle (already extracted for embedded tracks), reuse or
+-- rebuild the cache, run the API preflight when new lines need translating,
+-- then start the batch pipeline.
+local function begin_translation(source_path, base_path, keep_track_id, force)
+    local translated_file = path_with_suffix(base_path, TRANSLATED_SUFFIX)
+    if not translated_file then
+        remove_temp_subtitle_file(source_path)
+        translating = false
+        mp.osd_message("无法确定字幕输出路径", 5)
+        msg.error("Cannot derive output path from: " .. tostring(base_path))
         return
     end
 
-    if not o.api_key or o.api_key == "" then
-        mp.osd_message("未配置 api_key，无法翻译字幕", 5)
-        msg.error("api_key is empty, subtitle translation aborted")
-        return
-    end
-
-    if not subtitles_file then
-        subtitles_file = get_current_sub()
-    end
-    if not subtitles_file then
-        mp.osd_message("当前没有可翻译的外部 srt 字幕", 5)
-        msg.error("No external .srt subtitle is currently loaded")
-        return
-    end
-
-    -- Parse the original subtitle file
-    local subtitles = parse_srt(subtitles_file)
+    local subtitles = parse_subtitle(source_path)
     if not subtitles or #subtitles == 0 then
+        remove_temp_subtitle_file(source_path)
+        translating = false
         mp.osd_message("字幕文件为空或解析失败", 5)
-        msg.error("Failed to parse .srt file: " .. subtitles_file)
+        msg.error("Failed to parse subtitle file: " .. tostring(source_path))
         return
+    end
+
+    -- The timestamp-keyed caches belong to one subtitle/video base. A manual
+    -- translate of another path without unloading the current file would
+    -- otherwise answer lines from the previous file's cache.
+    if force or cached_file ~= base_path then
+        translated_cache = {}
+        progress_cache = {}
+        content_cache = {}
+        cached_file = base_path
     end
 
     -- Reuse whatever a previous run already translated, so triggering the
-    -- translation again only pays for the missing lines
-    local translated_file = subtitles_file:gsub("%.srt$", ".translate.srt")
-    if file_exists(translated_file) then
+    -- translation again only pays for the missing lines. force skips this and
+    -- removes the old cache once the API preflight has passed.
+    if not force and file_exists(translated_file) then
+        local source_keys = build_entry_keys(subtitles)
+        local source_by_key = {}
+        for i, entry in ipairs(subtitles) do
+            local key = source_keys[i]
+            if key and entry.text then
+                source_by_key[key] = strip_tags(entry.text):gsub("[\r\n]+", " ")
+            end
+        end
         local already = parse_srt(translated_file)
+        local seen = {}
         local reused = 0
         for _, entry in ipairs(already or {}) do
-            local key = normalize_timestamp(entry.timestamp)
-            if key and entry.text and entry.text ~= "" and not translated_cache[key] then
-                -- Older cache files still carry the trailing full stop
-                translated_cache[key] = trim_trailing_punctuation(entry.text)
-                reused = reused + 1
+            local base = entry.timestamp and normalize_timestamp(entry.timestamp) or nil
+            if base and entry.text and entry.text ~= "" then
+                local occ = (seen[base] or 0) + 1
+                seen[base] = occ
+                local key
+                local idx = tonumber(entry.index)
+                if idx and subtitles[idx] and source_keys[idx]
+                    and normalize_timestamp(subtitles[idx].timestamp) == base then
+                    key = source_keys[idx]
+                else
+                    key = base .. "#" .. occ
+                end
+                if not translated_cache[key] then
+                    -- Older cache files still carry the trailing full stop
+                    local text = trim_trailing_punctuation(entry.text)
+                    translated_cache[key] = text
+                    local source = source_by_key[key]
+                    if source and source ~= "" then
+                        content_cache[source] = text
+                    end
+                    reused = reused + 1
+                end
             end
         end
         if reused > 0 then
@@ -1476,12 +2712,123 @@ local function translate_srt_file(subtitles_file)
         end
     end
 
-    mp.osd_message("AI 字幕翻译中", 5)
-    msg.info("AI subtitle translation started: " .. subtitles_file)
+    local needs_api = false
+    local entry_keys = build_entry_keys(subtitles)
+    for i, entry in ipairs(subtitles) do
+        local key = entry_keys[i]
+        if key and not translated_cache[key] then
+            needs_api = true
+            break
+        end
+    end
 
-    -- Start translating
+    local function start()
+        if force then
+            os.remove(translated_file)
+        end
+        mp.osd_message("AI 字幕翻译中", 5)
+        msg.info("AI subtitle translation started: " .. tostring(base_path))
+        translate_and_write(subtitles, source_path, base_path, keep_track_id)
+    end
+
+    if not needs_api then
+        start()
+        return
+    end
+
+    local epoch_before = run_epoch
+    mp.osd_message("正在检查 AI 服务...", 2)
+
+    local function fail_preflight(detail)
+        translating = false
+        remove_temp_subtitle_file(source_path)
+        mp.osd_message("AI 服务预检失败: " .. detail, 6)
+        msg.error("AI service preflight failed: " .. detail)
+    end
+
+    check_api_ready(function(ok, detail, reason)
+        if epoch_before ~= run_epoch or not translating then return end
+        if ok then
+            start()
+            return
+        end
+        if o.auto_start_service and reason == "connect" and api_is_local() then
+            msg.info("API preflight failed (" .. tostring(detail) .. "); auto-starting local model service")
+            start_local_service_and_wait(function(started_ok, start_detail)
+                if epoch_before ~= run_epoch or not translating then return end
+                if not started_ok then
+                    fail_preflight(start_detail or "启动本地模型服务失败")
+                    return
+                end
+                start()
+            end)
+            return
+        end
+        fail_preflight(detail)
+    end)
+end
+
+-- Kick off extraction (for embedded subtitles) and then the common
+-- translation setup.
+local function translate_source(source, force)
+    if translating then
+        mp.osd_message("字幕翻译正在进行中", 3)
+        return
+    end
+    if not o.api_key or o.api_key == "" then
+        mp.osd_message("未配置 api_key，无法翻译字幕", 5)
+        msg.error("api_key is empty, subtitle translation aborted")
+        return
+    end
     translating = true
-    translate_and_write(subtitles, subtitles_file)
+    local epoch_before = run_epoch
+    local keep_track_id = source.keep_track_id or source.track_id
+    if source.embedded then
+        mp.osd_message("正在提取内嵌字幕...", 5)
+        msg.info("Extracting embedded subtitle track " .. tostring(source.track_id)
+            .. " from " .. tostring(source.base))
+        extract_embedded_subtitle(source, function(extracted_path, detail)
+            if epoch_before ~= run_epoch or not translating then return end
+            if not extracted_path then
+                translating = false
+                mp.osd_message("内嵌字幕提取失败: " .. tostring(detail), 6)
+                msg.error("Embedded subtitle extraction failed: " .. tostring(detail))
+                return
+            end
+            begin_translation(extracted_path, source.base, keep_track_id, force)
+        end)
+    else
+        begin_translation(source.path, source.base, keep_track_id, force)
+    end
+end
+
+-- Translate the current subtitle file (or an explicitly supplied path).
+-- force=true is used by retranslate: ignore the existing .译文.srt
+-- cache and translate from scratch.
+local function translate_srt_file(subtitles_file, force)
+    if translating then
+        mp.osd_message("字幕翻译正在进行中", 3)
+        return
+    end
+    if not o.api_key or o.api_key == "" then
+        mp.osd_message("未配置 api_key，无法翻译字幕", 5)
+        msg.error("api_key is empty, subtitle translation aborted")
+        return
+    end
+
+    local source
+    if subtitles_file then
+        if not subtitle_ext(subtitles_file) then
+            mp.osd_message("只支持 .srt、.vtt、.ass、.ssa 字幕", 5)
+            msg.error("Unsupported subtitle format: " .. tostring(subtitles_file))
+            return
+        end
+        source = { path = subtitles_file, base = subtitles_file, track_id = nil }
+    else
+        source = resolve_current_source(true, false)
+        if not source then return end
+    end
+    translate_source(source, force)
 end
 --------------------------------------------------
 
@@ -1491,11 +2838,23 @@ mp.add_hook("on_unload", 50, function()
     -- resurrect the run that is being torn down.
     run_epoch = run_epoch + 1
     -- Kill the requests still in flight: their callbacks would otherwise run
-    -- against the state of whatever file gets loaded next
-    for _, cancel in ipairs(active_cancels) do
-        if cancel then cancel() end
-    end
+    -- against the state of whatever file gets loaded next.
+    -- Snapshot and clear before aborting: a callback that runs synchronously
+    -- removes its own entry from active_cancels, and iterating the live table
+    -- while it shrinks would skip the next cancel.
+    local cancels = active_cancels
     active_cancels = {}
+    for _, cancel in ipairs(cancels) do
+        if type(cancel) == "function" then
+            cancel()
+        elseif cancel then
+            mp.abort_async_command(cancel)
+        end
+    end
+    if auto_translate_timer then
+        auto_translate_timer:kill()
+        auto_translate_timer = nil
+    end
     translating = false
     pending_queue = {}
     pump_scheduled = false
@@ -1506,12 +2865,154 @@ mp.add_hook("on_unload", 50, function()
     last_ass_content = {}
     originals_cache = {}
     ass_track_id = {}
+    cached_file = nil
     seek_pump = nil
+    last_embedded_track_by_base = {}
+    last_source_by_base = {}
+    for _, path in ipairs(embedded_temp_files) do
+        os.remove(path)
+    end
+    embedded_temp_files = {}
     collectgarbage()
 end)
 
--- Trigger with: script-message translate [optional path to an .srt]
+-- Trigger with: script-message translate [optional path to a supported subtitle]
 mp.register_script_message("translate", translate_srt_file)
+
+-- Re-translate from scratch (menu item): ignores and rebuilds the .译文.srt cache.
+mp.register_script_message("retranslate", function(subtitles_file)
+    translate_srt_file(subtitles_file, true)
+end)
+
+-- Persist a boolean script option to script-opts/sub_translate_AI.conf so a
+-- menu toggle survives an mpv restart. Only that option's line is replaced;
+-- comments and other options stay as they are.
+local function save_boolean_option(key, enabled)
+    local path = mp.command_native({"expand-path", "~~/script-opts/sub_translate_AI.conf"})
+    if type(path) ~= "string" or path == "" then
+        msg.error("Cannot resolve sub_translate_AI.conf path; " .. key .. " not saved")
+        return false
+    end
+    local file = io.open(path, "rb")
+    local content = nil
+    if file then
+        content = file:read("*a")
+        file:close()
+    end
+    content = content or ""
+    local newline = content:find("\r\n", 1, true) and "\r\n" or "\n"
+    local value = enabled and "yes" or "no"
+    local body = content:gsub("\r\n", "\n")
+    local lines = {}
+    local replaced = false
+    if body ~= "" then
+        if body:sub(-1) ~= "\n" then body = body .. "\n" end
+        for line in body:gmatch("(.-)\n") do
+            if not line:match("^%s*#") and line:match("^%s*" .. key .. "%s*=") then
+                line = key .. "=" .. value
+                replaced = true
+            end
+            lines[#lines + 1] = line
+        end
+    end
+    if not replaced then
+        lines[#lines + 1] = key .. "=" .. value
+    end
+    local new_content = table.concat(lines, newline) .. newline
+
+    local tmp = path .. ".tmp"
+    local out = io.open(tmp, "wb")
+    if not out then
+        msg.error("Cannot write " .. tmp)
+        return false
+    end
+    out:write(new_content)
+    out:close()
+    os.remove(path)
+    if not os.rename(tmp, path) then
+        -- Rename refused (file open elsewhere): fall back to in-place write.
+        out = io.open(path, "wb")
+        if not out then
+            os.remove(tmp)
+            msg.error("Cannot write " .. path)
+            return false
+        end
+        out:write(new_content)
+        out:close()
+        os.remove(tmp)
+    end
+    return true
+end
+
+-- Toggle auto-translate at runtime (menu item "开/关 自动翻译（AI）").
+mp.register_script_message("toggle-auto-translate", function()
+    o.auto_translate = not o.auto_translate
+    if not o.auto_translate and auto_translate_timer then
+        auto_translate_timer:kill()
+        auto_translate_timer = nil
+    end
+    publish_auto_translate()
+    local saved = save_boolean_option("auto_translate", o.auto_translate)
+    local state = o.auto_translate and "开" or "关"
+    if saved then
+        mp.osd_message("自动翻译: " .. state .. "（已保存）", 2)
+    else
+        mp.osd_message("自动翻译: " .. state .. "（保存失败）", 3)
+    end
+    msg.info("auto_translate: " .. (o.auto_translate and "on" or "off")
+        .. (saved and " (saved)" or " (save failed)"))
+end)
+
+-- Toggle auto-start local model service at runtime (menu item
+-- "开/关 自动启动本地模型服务（AI）").
+mp.register_script_message("toggle-auto-start-service", function()
+    o.auto_start_service = not o.auto_start_service
+    publish_auto_start_service()
+    local saved = save_boolean_option("auto_start_service", o.auto_start_service)
+    local state = o.auto_start_service and "开" or "关"
+    if saved then
+        mp.osd_message("自动启动本地模型服务: " .. state .. "（已保存）", 2)
+    else
+        mp.osd_message("自动启动本地模型服务: " .. state .. "（保存失败）", 3)
+    end
+    msg.info("auto_start_service: " .. (o.auto_start_service and "on" or "off")
+        .. (saved and " (saved)" or " (save failed)"))
+end)
+
+-- Auto-translate after a video is opened. The short delay lets mpv finish
+-- auto-loading external subtitles and selecting the subtitle track.
+mp.register_event("file-loaded", function()
+    if not o.auto_translate then return end
+    if auto_translate_timer then
+        auto_translate_timer:kill()
+        auto_translate_timer = nil
+    end
+    local epoch_before = run_epoch
+    auto_translate_timer = mp.add_timeout(1.0, function()
+        auto_translate_timer = nil
+        if epoch_before ~= run_epoch or translating then return end
+        if not o.auto_translate then return end
+        if not o.api_key or o.api_key == "" then
+            msg.error("auto_translate skipped: api_key is empty")
+            return
+        end
+        local cur = mp.get_property_native("current-tracks/sub")
+        if cur then
+            local track = find_subtitle_track_by_id(cur.id) or cur
+            local fname = track["external-filename"]
+            if track.external and fname and is_generated_output(fname) then
+                msg.debug("auto_translate skipped: generated subtitle is already selected")
+                return
+            end
+        end
+        local source = resolve_current_source(false, true)
+        if not source then
+            msg.debug("auto_translate skipped: no supported subtitle found")
+            return
+        end
+        translate_source(source, false)
+    end)
+end)
 
 -- Re-prioritise the translation queue after a seek. The short delay lets the
 -- new position settle, so sort_queue() reads the time-pos the user jumped to
