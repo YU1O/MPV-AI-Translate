@@ -149,6 +149,23 @@ Windows 下 `auto_start_command` 直接填写可执行文件路径和参数，�
 - API 预检要求服务提供 OpenAI 兼容的 `/models` 接口
 - 自动启动本地模型服务仅适用于本机地址
 
+## 上游同步基线
+
+- 上游仓库：[dyphire/mpv-sub-fastwhisper](https://github.com/dyphire/mpv-sub-fastwhisper)
+- 上游脚本没有单独的版本 tag（仓库唯一 Release 是 faster-whisper 可执行文件），以下用提交号记录基线
+- 当前已跟踪到上游最新提交：`a627d1ace85be53fdcfd5451b101881a3ce4a3dd`（2026-05-30，`feat: add compute type option for fastwhisper command`）
+- 本地脚本基于该版本改造：移除了 faster-whisper 语音识别部分，只保留并扩展字幕翻译功能
+
+下次跟踪上游更新时，从这里继续比较：
+
+`https://github.com/dyphire/mpv-sub-fastwhisper/compare/a627d1ace85be53fdcfd5451b101881a3ce4a3dd...master`
+
+或本地查看脚本提交：
+
+```bash
+git log a627d1ace85be53fdcfd5451b101881a3ce4a3dd..HEAD -- sub-fastwhisper.lua
+```
+
 ## 许可
 
 MIT，原作者 dyphire，详见 [LICENSE](LICENSE)。
