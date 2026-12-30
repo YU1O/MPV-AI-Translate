@@ -1,4 +1,4 @@
-# mpv-sub-translate-ai
+# MPV-AI-Translate
 
 mpv 播放时的外挂/内嵌文本字幕 AI 翻译脚本。基于 [dyphire/mpv-sub-fastwhisper](https://github.com/dyphire/mpv-sub-fastwhisper) 改造，原版 MIT；已剥离 faster-whisper 语音识别部分，只保留字幕翻译：通过 OpenAI 兼容接口把字幕翻译为目标语言，并生成纯译文 SRT 和双语 ASS 字幕。
 
