@@ -156,16 +156,6 @@ Windows 下 `auto_start_command` 直接填写可执行文件路径和参数，�
 - 当前已跟踪到上游最新提交：`a627d1ace85be53fdcfd5451b101881a3ce4a3dd`（2026-05-30，`feat: add compute type option for fastwhisper command`）
 - 本地脚本基于该版本改造：移除了 faster-whisper 语音识别部分，只保留并扩展字幕翻译功能
 
-下次跟踪上游更新时，从这里继续比较：
-
-`https://github.com/dyphire/mpv-sub-fastwhisper/compare/a627d1ace85be53fdcfd5451b101881a3ce4a3dd...master`
-
-或本地查看脚本提交：
-
-```bash
-git log a627d1ace85be53fdcfd5451b101881a3ce4a3dd..HEAD -- sub-fastwhisper.lua
-```
-
 ## 许可
 
 MIT，原作者 dyphire，详见 [LICENSE](LICENSE)。
