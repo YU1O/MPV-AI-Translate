@@ -13,14 +13,16 @@ mpv 播放时的外挂/内嵌文本字幕 AI 翻译脚本。基于 [dyphire/mpv-
 - 打开视频后自动翻译、自动启动服务均可在菜单中开关，并写回配置文件持久化
 - 跟随播放进度优先翻译当前/即将播放的字幕行，支持分小批优先上屏、并发请求、失败自动降批重试
 - 复用已有译文缓存；支持忽略缓存重新翻译
+- 支持可选字幕预过滤规则（`scripts/sub_translate_AI-filter.txt`），支持 `contains=` / `exact=` / `word=` / `regex=`，过滤后无内容行不再请求翻译
 - 输出双语 ASS 时自动清理译文行尾多余标点，并可自定义字体、字号、原文颜色和透明度等样式
 - 同一时间戳的多条字幕（如 ASS 同时间双人对白）分别翻译，不会互相覆盖
 
 ## 安装
 
 1. 把 `sub-translate-AI.lua` 放到 mpv 配置目录下的 `scripts/`
-2. 把 `sub_translate_AI.conf` 放到同级的 `script-opts/`，文件名必须与脚本名对应（`sub_translate_AI`）
-3. 确保系统 `PATH` 中有 `curl`（请求 API 使用）；翻译内嵌文本字幕还需要 `ffmpeg`，否则可在配置的 `ffmpeg_path` 中填写完整路径
+2. 可选：把 `sub_translate_AI-filter.txt` 一起放到 `scripts/`，用于字幕预过滤；不放则不启用过滤规则
+3. 把 `sub_translate_AI.conf` 放到同级的 `script-opts/`，文件名必须与脚本名对应（`sub_translate_AI`）
+4. 确保系统 `PATH` 中有 `curl`（请求 API 使用）；翻译内嵌文本字幕还需要 `ffmpeg`，否则可在配置的 `ffmpeg_path` 中填写完整路径
 
 ## 用法
 
@@ -67,7 +69,7 @@ ALT+f            script-message-to sub_translate_AI translate                   
 ### API
 
 - `api_url`：OpenAI 兼容的 `/chat/completions` 地址
-- `api_key`：API key；本地服务可用占位符，不要把真实密钥提交到公开仓库
+- `api_key`：API key；本地服务留空或填 `nullkey` 时不发送 `Authorization` 头，不要把真实密钥提交到公开仓库
 - `api_mode`：模型 ID
 - `api_temperature`：采样温度，重试时自动降到 `0.2`
 - `api_timeout`：单次请求超时秒数
@@ -84,6 +86,16 @@ ALT+f            script-message-to sub_translate_AI translate                   
 - `strip_trailing_punctuation`：清理译文行尾多余标点（保留 `...`、`…`、`！`、`？`、`~` 等语气）
 - `font_name`、`font_size`、`orig_font_size`、`orig_color`、`orig_alpha`、`margin_v`：双语 ASS 样式
 - `explicit_vocab_hint`：可选的特定语境词汇偏好提示，可按需要留空或修改
+
+### 字幕预过滤
+
+可选文件 `sub_translate_AI-filter.txt` 放在 `scripts/`（与脚本同目录）；文件不存在时不启用，每次开始翻译（含重新翻译）都会重新读取。规则区分大小写：
+
+- `contains=xxx`：删除行内所有 `xxx` 片段
+- `exact=xxx`：整行完全等于 `xxx` 时跳过
+- `word=xxx`：删除独立的 ASCII 单词 `xxx`，中文/全角符号相邻也会按边界处理
+- `regex=xxx`：按 Lua patterns 删除匹配片段（注意不是 PCRE）
+- 以 `#` 开头的行是注释
 
 ### 内嵌字幕提取
 
@@ -104,7 +116,7 @@ LM Studio（默认）：
 
 ```conf
 api_url=http://localhost:1234/v1/chat/completions
-api_key=lmstudio
+api_key=nullkey
 api_mode=hy-mt3-7b
 ```
 
@@ -112,7 +124,7 @@ Ollama：
 
 ```conf
 api_url=http://localhost:11434/v1/chat/completions
-api_key=ollama
+api_key=nullkey
 api_mode=你的模型名
 auto_start_service=yes
 auto_start_command=ollama serve
@@ -122,7 +134,7 @@ llama.cpp：
 
 ```conf
 api_url=http://localhost:8080/v1/chat/completions
-api_key=llama
+api_key=nullkey
 auto_start_service=yes
 auto_start_command="C:\Tools\llama.cpp\llama-server.exe" -m "D:\models\model.gguf" --port 8080
 ```

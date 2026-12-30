@@ -1,0 +1,32 @@
+# sub_translate_AI-filter.txt
+# 放置位置：与 sub-translate-AI.lua 同目录（MPV 的 scripts 目录）
+# 规则区分大小写；每次开始新的翻译（含“重新翻译”）都会重新读取本文件
+#
+# contains=xxx  删除行内所有 xxx 片段（删完为空则跳过该行）
+# exact=xxx     整行完全等于 xxx 时跳过
+# word=xxx      仅删除独立的 ASCII 单词 xxx（按空格/标点等边界判断）
+# regex=xxx     按 Lua 模式删除所有匹配片段（注意：是 Lua patterns，不是 PCRE）
+#               示例：regex=^%[[^%]]*%]%s*  删除行首方括号包裹的注释及后续空白
+# 以 # 开头的行是注释，不生效
+
+# 常见字幕组与制作信息
+contains=字幕组
+contains=字幕制作
+contains=后期制作
+contains=时间轴
+contains=校对：
+contains=校对:
+contains=翻译：
+contains=翻译:
+contains=压制
+contains=仅供学习交流
+
+# 常见非台词整行
+exact=本字幕仅供学习交流
+exact=转载请注明出处
+
+# 常见声音/背景标记（只删标记本身，保留同句其他内容）
+word=BGM
+word=SE
+word=OP
+word=ED

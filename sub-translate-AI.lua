@@ -131,6 +131,14 @@ local function trim(s)
     return (s:gsub("^%s*(.-)%s*$", "%1"))
 end
 
+-- Local OpenAI-compatible servers usually need no key. Treat empty and the
+-- literal "nullkey" as "do not send an Authorization header".
+local function effective_api_key()
+    local key = trim(tostring(o.api_key or ""))
+    if key == "" or key:lower() == "nullkey" then return nil end
+    return key
+end
+
 -- Plain "RRGGBB" (+ alpha) to the "&HAABBGGRR" spelling ASS expects
 local function rgb_to_ass(hex, alpha)
     hex = tostring(hex or ""):gsub("^#", ""):gsub("^&H", ""):gsub("&$", "")
@@ -294,7 +302,33 @@ local function strip_number_prefix(s, num)
     return trim(text)
 end
 
--- Reduce one line of model output to "<number>", "<translated text>"
+-- Strip a preamble a small model may prepend despite the prompt:
+-- "以下是翻译：", "Here is the translation:", etc. Runs after the "N | "
+-- prefix is removed, so "1 | 以下是翻译：早上好" comes out as "早上好".
+local OUTPUT_PREAMBLE_PREFIXES = {
+    "here is the translation:", "here's the translation:",
+    "here is the translated text:", "here is the translated subtitle:",
+    "here is your translation:", "translation:",
+    "翻译：", "翻译:", "译文：", "译文:",
+    "以下是翻译：", "以下是翻译:", "以下是译文：", "以下是译文:",
+}
+local function strip_output_preamble(text)
+    local t = trim(text or "")
+    local changed = true
+    while changed do
+        changed = false
+        local lower = t:lower()
+        for _, prefix in ipairs(OUTPUT_PREAMBLE_PREFIXES) do
+            if #t >= #prefix and lower:sub(1, #prefix) == prefix then
+                t = trim(t:sub(#prefix + 1))
+                changed = true
+                break
+            end
+        end
+    end
+    return t
+end
+
 local function sanitize_output_line(line)
     local s = trim(line or "")
     s = s:gsub("^[-*>#%s]+", ""):gsub("^[\"'`]+", "")
@@ -307,6 +341,7 @@ local function sanitize_output_line(line)
         text = strip_number_prefix(text, num)
     end
 
+    text = strip_output_preamble(text)
     if text == "" then return nil, nil end
     return num, text
 end
@@ -413,6 +448,134 @@ local function file_exists(path)
         return meta and meta.is_file
     end
     return false
+end
+
+-- Optional subtitle prefilter, read from scripts/sub_translate_AI-filter.txt.
+-- Rules use the same text format as the PotPlayer AI Translator plugin:
+--   contains=xxx   删除行内所有 xxx
+--   exact=xxx      整行等于 xxx 时跳过翻译
+--   word=xxx       仅删除独立的 ASCII 单词 xxx
+--   regex=xxx      按 Lua 模式删除匹配片段（注意是 Lua patterns，不是 PCRE）
+-- Lines starting with # and blank lines are ignored. 规则区分大小写。The file
+-- is reloaded for every new translation run (including retranslate).
+local SUBTITLE_FILTER_FILE = "~~/scripts/sub_translate_AI-filter.txt"
+local subtitle_filters = { contains = {}, exact = {}, word = {}, regex = {} }
+
+local function is_word_boundary(ch)
+    if ch == "" then return true end
+    -- CJK 字符/全角符号也是词边界，否则 "BGM" 夹在【BGM】或中文中间时 word= 规则不生效
+    if ch:byte() >= 128 then return true end
+    return (" \t\r\n.,!?;:()[]{}<>/\\\"'`~@#$%^&*+=|-"):find(ch, 1, true) ~= nil
+end
+
+local function remove_plain_all(text, rule)
+    local first = text:find(rule, 1, true)
+    if not first then return text, false end
+    local parts, pos = {}, 1
+    while true do
+        local s, e = text:find(rule, pos, true)
+        if not s then
+            parts[#parts + 1] = text:sub(pos)
+            break
+        end
+        parts[#parts + 1] = text:sub(pos, s - 1)
+        pos = e + 1
+    end
+    return table.concat(parts), true
+end
+
+local function remove_whole_word(text, rule)
+    local changed = false
+    local start = 1
+    while start <= #text do
+        local s, e = text:find(rule, start, true)
+        if not s then break end
+        local before = s > 1 and text:sub(s - 1, s - 1) or ""
+        local after = e < #text and text:sub(e + 1, e + 1) or ""
+        if is_word_boundary(before) and is_word_boundary(after) then
+            text = text:sub(1, s - 1) .. text:sub(e + 1)
+            start = s
+            changed = true
+        else
+            start = s + 1
+        end
+    end
+    return text, changed
+end
+
+local function load_subtitle_filters()
+    subtitle_filters = { contains = {}, exact = {}, word = {}, regex = {} }
+    local path = mp.command_native({ "expand-path", SUBTITLE_FILTER_FILE })
+    if type(path) ~= "string" or path == "" then return end
+    local file = io.open(path, "rb")
+    if not file then
+        msg.debug("No subtitle filter file at " .. path)
+        return
+    end
+    local data = file:read("*a") or ""
+    file:close()
+    if #data > 262144 then
+        msg.warn("Subtitle filter file exceeds 256 KiB; ignoring: " .. path)
+        return
+    end
+    if data:sub(1, 3) == "\239\187\191" then data = data:sub(4) end
+    data = data:gsub("\r\n", "\n"):gsub("\r", "\n")
+    local counts = { contains = 0, exact = 0, word = 0, regex = 0 }
+    for line in data:gmatch("[^\n]+") do
+        if line:sub(1, 1) ~= "#" then
+            for _, kind in ipairs({ "contains", "exact", "word", "regex" }) do
+                local prefix = kind .. "="
+                if line:sub(1, #prefix) == prefix then
+                    local value = line:sub(#prefix + 1)
+                    if value ~= "" then
+                        table.insert(subtitle_filters[kind], value)
+                        counts[kind] = counts[kind] + 1
+                    end
+                    break
+                end
+            end
+        end
+    end
+    local total = counts.contains + counts.exact + counts.word + counts.regex
+    if total > 0 then
+        msg.info(string.format("Loaded subtitle filter rules: contains=%d exact=%d word=%d regex=%d",
+            counts.contains, counts.exact, counts.word, counts.regex))
+    end
+end
+
+-- Apply the optional filters to plain subtitle text. Returns "" when the whole
+-- line should be skipped; otherwise returns the cleaned text to send to the API.
+local function apply_subtitle_filters(text)
+    if not text or text == "" then return text end
+    local trimmed = trim(text)
+    for _, rule in ipairs(subtitle_filters.exact) do
+        if rule ~= "" and trimmed == rule then return "" end
+    end
+    local changed = false
+    for _, rule in ipairs(subtitle_filters.word) do
+        if rule ~= "" then
+            local updated, hit = remove_whole_word(text, rule)
+            if hit then text, changed = updated, true end
+        end
+    end
+    for _, rule in ipairs(subtitle_filters.contains) do
+        if rule ~= "" then
+            local updated, hit = remove_plain_all(text, rule)
+            if hit then text, changed = updated, true end
+        end
+    end
+    for _, rule in ipairs(subtitle_filters.regex) do
+        if rule ~= "" then
+            local ok, res, count = pcall(string.gsub, text, rule, "")
+            if ok and count and count > 0 and res ~= text then
+                text, changed = res, true
+            elseif not ok then
+                msg.warn("Invalid subtitle filter regex (Lua pattern): " .. rule)
+            end
+        end
+    end
+    if changed then return trim(text) end
+    return text
 end
 
 -- Supported external subtitle formats. Matching is case-insensitive.
@@ -1286,9 +1449,14 @@ local function call_gpt_api(subtitles, callback, temperature)
     local command = {
         "curl", "-s", "-X", "POST", o.api_url,
         "-H", "Content-Type: application/json",
-        "-H", "Authorization: Bearer " .. o.api_key,
-        "-d", request_json
     }
+    local api_key = effective_api_key()
+    if api_key then
+        table.insert(command, "-H")
+        table.insert(command, "Authorization: Bearer " .. api_key)
+    end
+    table.insert(command, "-d")
+    table.insert(command, request_json)
 
     if o.api_timeout and o.api_timeout > 0 then
         table.insert(command, "--max-time")
@@ -1549,16 +1717,19 @@ local function translate_and_write(subtitles, subtitles_file, base_file, source_
                 -- A subtitle entry may span several lines; flatten it so that
                 -- one entry stays one line, otherwise the numbering breaks.
                 local one_line = strip_tags(subtitle.text):gsub("[\r\n]+", " ")
-                -- Nothing translatable in there ("...", "♪"): keep the
-                -- original and save the tokens
-                if is_noop_text(one_line) then
-                    translated_cache[key] = one_line
+                local raw_one_line = one_line
+                local filtered_line = apply_subtitle_filters(one_line)
+                -- Nothing translatable in there ("...", "♪", or removed by
+                -- the filter rules): keep the original and save the tokens
+                if filtered_line == "" or is_noop_text(filtered_line) then
+                    translated_cache[key] = raw_one_line
                     done_count = done_count + 1
-                elseif content_cache[one_line] then
+                elseif content_cache[filtered_line] then
                     -- Repeated line: reuse the earlier translation, no request
-                    translated_cache[key] = content_cache[one_line]
+                    translated_cache[key] = content_cache[filtered_line]
                     done_count = done_count + 1
                 else
+                    one_line = filtered_line
                     table.insert(batch, #batch_keys + 1 .. " | " .. one_line)
                     table.insert(batch_keys, key)
                     table.insert(batch_sources, one_line)
@@ -1580,8 +1751,10 @@ local function translate_and_write(subtitles, subtitles_file, base_file, source_
         local context = {}
         local ctx_count = math.max(0, math.floor(tonumber(o.context_lines) or 0))
         for i = math.max(1, batch_start_index - ctx_count), batch_start_index - 1 do
-            local prev = strip_tags(subtitles[i].text):gsub("[\r\n]+", " ")
-            if prev ~= "" then
+            local prev = strip_tags(subtitles[i].text or ""):gsub("[\r\n]+", " ")
+            local filtered_prev = apply_subtitle_filters(prev)
+            if filtered_prev ~= "" and not is_noop_text(filtered_prev) then
+                prev = filtered_prev
                 -- 已翻过的前文带上实际译法（src => dst），译名、称谓和语气
                 -- 跨批次才对得上；没翻过就只有原文。复用 content_cache 的键
                 -- 生成规则，保证命中。
@@ -2197,10 +2370,15 @@ local function check_api_ready(callback)
     timeout = math.min(timeout, 10)
     local args = {
         "curl", "-sS", "--max-time", tostring(timeout),
-        "-H", "Authorization: Bearer " .. tostring(o.api_key or ""),
-        "-w", "\n__HTTP_STATUS__%{http_code}",
-        models_url,
     }
+    local api_key = effective_api_key()
+    if api_key then
+        table.insert(args, "-H")
+        table.insert(args, "Authorization: Bearer " .. api_key)
+    end
+    table.insert(args, "-w")
+    table.insert(args, "\n__HTTP_STATUS__%{http_code}")
+    table.insert(args, models_url)
     local epoch_before = run_epoch
     local cancel
     cancel = mp.command_native_async({
@@ -2657,6 +2835,8 @@ local function begin_translation(source_path, base_path, keep_track_id, force)
         return
     end
 
+    load_subtitle_filters()
+
     -- The timestamp-keyed caches belong to one subtitle/video base. A manual
     -- translate of another path without unloading the current file would
     -- otherwise answer lines from the previous file's cache.
@@ -2698,12 +2878,19 @@ local function begin_translation(source_path, base_path, keep_track_id, force)
                 if not translated_cache[key] then
                     -- Older cache files still carry the trailing full stop
                     local text = trim_trailing_punctuation(entry.text)
-                    translated_cache[key] = text
                     local source = source_by_key[key]
-                    if source and source ~= "" then
-                        content_cache[source] = text
+                    local filtered_source = source and apply_subtitle_filters(source) or nil
+                    -- Filtered-out/no-op lines should display the original only,
+                    -- even if an older cache file still has a translation.
+                    if not (filtered_source and (filtered_source == ""
+                        or is_noop_text(filtered_source))) then
+                        translated_cache[key] = text
+                        if filtered_source and filtered_source ~= "" then
+                            -- 后续翻译/上下文按过滤后的文本查 content_cache
+                            content_cache[filtered_source] = text
+                        end
+                        reused = reused + 1
                     end
-                    reused = reused + 1
                 end
             end
         end
@@ -2717,8 +2904,12 @@ local function begin_translation(source_path, base_path, keep_track_id, force)
     for i, entry in ipairs(subtitles) do
         local key = entry_keys[i]
         if key and not translated_cache[key] then
-            needs_api = true
-            break
+            local source_text = strip_tags(entry.text or ""):gsub("[\r\n]+", " ")
+            local filtered = apply_subtitle_filters(source_text)
+            if filtered ~= "" and not is_noop_text(filtered) then
+                needs_api = true
+                break
+            end
         end
     end
 
@@ -2775,11 +2966,6 @@ local function translate_source(source, force)
         mp.osd_message("字幕翻译正在进行中", 3)
         return
     end
-    if not o.api_key or o.api_key == "" then
-        mp.osd_message("未配置 api_key，无法翻译字幕", 5)
-        msg.error("api_key is empty, subtitle translation aborted")
-        return
-    end
     translating = true
     local epoch_before = run_epoch
     local keep_track_id = source.keep_track_id or source.track_id
@@ -2808,11 +2994,6 @@ end
 local function translate_srt_file(subtitles_file, force)
     if translating then
         mp.osd_message("字幕翻译正在进行中", 3)
-        return
-    end
-    if not o.api_key or o.api_key == "" then
-        mp.osd_message("未配置 api_key，无法翻译字幕", 5)
-        msg.error("api_key is empty, subtitle translation aborted")
         return
     end
 
@@ -2992,10 +3173,6 @@ mp.register_event("file-loaded", function()
         auto_translate_timer = nil
         if epoch_before ~= run_epoch or translating then return end
         if not o.auto_translate then return end
-        if not o.api_key or o.api_key == "" then
-            msg.error("auto_translate skipped: api_key is empty")
-            return
-        end
         local cur = mp.get_property_native("current-tracks/sub")
         if cur then
             local track = find_subtitle_track_by_id(cur.id) or cur
